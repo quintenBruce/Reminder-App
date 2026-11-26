@@ -110,6 +110,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -344,6 +346,15 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val focusManager = LocalFocusManager.current
     var draft by rememberSaveable { mutableStateOf("") }
+    val draftFocus = remember { FocusRequester() }
+    var discardDraft by remember { mutableStateOf(false) }
+    val startNewReminder = {
+        if (model.startFreshConversation()) { draft = ""; keyboard?.hide(); focusManager.clearFocus() }
+    }
+    val requestNewReminder = {
+        if (draft.isNotBlank() || state.turns.isNotEmpty() || state.proposal != null) discardDraft = true
+        else startNewReminder()
+    }
     val conversationList = rememberLazyListState()
     var lastScrolledResponse by rememberSaveable { mutableStateOf("") }
     var draftFocused by remember { mutableStateOf(false) }
@@ -393,153 +404,98 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
         else if (!state.profileReady) ProfileScreen(state, model, Modifier.fillMaxSize().padding(padding))
         else when (state.tab) {
             "Ask" -> Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-                val hasPendingMessage = state.pendingMessage != null ||
-                    state.composerProgress == ComposerProgress.TRANSCRIBING
-                LaunchedEffect(hasPendingMessage) {
-                    if (hasPendingMessage) {
-                        val pendingIndex = 1 + state.turns.size +
-                            (if (state.conversationOpener.isNotBlank()) 1 else 0) +
-                            (if (state.recipientChoices.isNotEmpty()) 1 else 0) +
-                            (if (state.proposal != null) 1 else 0)
-                        snapshotFlow { conversationList.layoutInfo.totalItemsCount }.first { it > pendingIndex }
-                        conversationList.animateScrollToItem(pendingIndex)
-                    }
-                }
-                LaunchedEffect(state.conversationId, state.turns.size) {
-                    val response = "${state.conversationId}:${state.turns.size}"
+                val hasPendingMessage = state.pendingMessage != null || state.composerProgress == ComposerProgress.TRANSCRIBING
+                val reviewIndex = 1 + state.turns.size + (if (state.conversationOpener.isNotBlank()) 1 else 0) +
+                    (if (state.recipientChoices.isNotEmpty()) 1 else 0)
+                LaunchedEffect(state.proposal?.id, state.turns.size) {
+                    val response = "${state.conversationId}:${state.turns.size}:${state.proposal?.id}"
                     if (state.turns.isNotEmpty() && response != lastScrolledResponse) {
-                        // Anchor after the entire review, even when the card is taller than the viewport.
-                        val endIndex = 1 + state.turns.size +
-                            (if (state.conversationOpener.isNotBlank()) 1 else 0) +
-                            (if (state.recipientChoices.isNotEmpty()) 1 else 0) +
-                            (if (state.proposal != null) 1 else 0)
-                        withFrameNanos { }
-                        snapshotFlow { conversationList.layoutInfo.totalItemsCount }.first { it == endIndex + 1 }
-                        conversationList.animateScrollToItem(endIndex)
+                        val target = if (state.proposal != null) reviewIndex else (reviewIndex - 1).coerceAtLeast(0)
+                        snapshotFlow { conversationList.layoutInfo.totalItemsCount }.first { it > target }
+                        conversationList.animateScrollToItem(target)
                         lastScrolledResponse = response
                     }
                 }
-                PullToRefreshBox(
-                    isRefreshing = false,
-                    onRefresh = {
-                        if (model.startFreshConversation()) {
-                            draft = ""
-                            keyboard?.hide()
-                            focusManager.clearFocus()
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = conversationList,
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) { ScreenHeading("New reminder", "Type or speak your reminder.") }
+                            TextButton(enabled = !state.busy, onClick = requestNewReminder) { Text("New reminder") }
                         }
-                    },
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) {
-                    LazyColumn(Modifier.fillMaxSize(), state = conversationList, contentPadding = PaddingValues(
-                        start = 20.dp, end = 20.dp, top = 18.dp, bottom = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        item {
-                            ScreenHeading("New reminder", "Type or speak your reminder.")
-                        }
-                        if (state.conversationOpener.isNotBlank()) item {
-                            AssistantMessage(state.conversationOpener)
-                        }
-                        items(state.turns) { (user, assistant) ->
-                            ConversationTurn(user, assistant)
-                        }
-                        if (state.recipientChoices.isNotEmpty()) item {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("Choose a friend", style = MaterialTheme.typography.titleMedium)
-                                state.recipientChoices.forEach { (name, username) ->
-                                    OutlinedButton(enabled = !state.busy, onClick = { model.chooseRecipient(username) }) { Text("$name (@$username)") }
-                                }
-                            }
-                        }
-                        state.proposal?.let { proposal -> item {
-                            Card(colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
-                                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Text(if (proposal.action == "delete") "Review deletion" else "Review reminder",
-                                        style = MaterialTheme.typography.titleMedium)
-                                    val review = proposal.review
-                                    if (review == null) {
-                                        // Older Functions deployments only return an unstructured summary.
-                                        Text(proposal.readback.replace(
-                                            Regex("; follow up every \\d+ minutes until Done\\. Confirm\\?", RegexOption.IGNORE_CASE), ""),
-                                            style = MaterialTheme.typography.bodyLarge)
-                                    } else {
-                                        review.title?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                                        review.actionDetail?.let { Text(it) }
-                                        review.whenAt?.let { Text("When · ${dateLabel(it)}") }
-                                        review.recurrence?.takeUnless { it == "Once" }?.let { cadence ->
-                                            val repeatTime = review.repeatTime?.let { " at $it" }.orEmpty()
-                                            Text("Repeats · $cadence$repeatTime")
-                                        }
-                                        review.scheduleZone?.let { Text("Schedule follows $it. Alert times shown in Central.") }
-                                        review.startsAt?.let { Text("Starts · ${dateLabel(it)}") }
-                                        review.endsAt?.let { Text("Ends · ${dateLabel(it)}") }
-                                        review.notes?.takeIf { it.isNotBlank() }?.let { Text("Notes · $it") }
-                                        if (review.recipients.isNotEmpty()) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                Text("Shared with · ${review.recipients.joinToString()}")
-                                                Text("Participants can edit. Done and Snooze apply individually.",
-                                                    style = MaterialTheme.typography.bodySmall)
-                                            }
-                                        }
-                                        review.followUpMinutes?.let { Text("Follow-up · Every $it minutes until Done") }
-                                    }
-                                    if (proposal.action == "create" || proposal.action == "edit") {
-                                        if (review?.whenAt == null && proposal.preview.isNotEmpty()) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                Text("NEXT ALERTS", style = MaterialTheme.typography.labelMedium)
-                                                proposal.preview.take(3).forEach { Text("•  ${dateLabel(it)}",
-                                                    style = MaterialTheme.typography.bodyMedium) }
-                                            }
-                                        }
-                                        if (proposal.priority) {
-                                            Text("Fullscreen alarm when permitted. Shared with everyone; each person can override it.", style = MaterialTheme.typography.bodySmall)
-                                            PriorityAccessButton()
-                                        }
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            androidx.compose.material3.Checkbox(checked = proposal.priority, onCheckedChange = { model.setProposalPriority(it) })
-                                            Text("Priority alarm")
-                                        }
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Button(enabled = !state.busy,
-                                            onClick = { onHaptic(); onConfirm() }) { Text(if (proposal.action == "create") "Create" else "Confirm") }
-                                        TextButton(onClick = model::cancelProposal) { Text("Cancel") }
-                                    }
-                                }
-                            }
-                        } }
-                        if (hasPendingMessage) item(key = "pending-message") {
-                            PendingConversationMessage(state.pendingMessage)
-                        }
-                        state.composerProgress?.takeUnless { it == ComposerProgress.TRANSCRIBING }?.let { progress -> item {
-                            Row(verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Text(progress.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        } }
-                        item(key = "conversation-end") { Spacer(Modifier.height(1.dp)) }
                     }
+                    if (state.conversationOpener.isNotBlank()) item { AssistantMessage(state.conversationOpener) }
+                    items(state.turns) { (user, assistant) -> ConversationTurn(user, assistant) }
+                    if (state.recipientChoices.isNotEmpty()) item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Choose a friend", style = MaterialTheme.typography.titleMedium)
+                            state.recipientChoices.forEach { (name, username) ->
+                                OutlinedButton(enabled = !state.busy, onClick = { model.chooseRecipient(username) }) { Text("$name (@$username)") }
+                            }
+                        }
+                    }
+                    state.proposal?.let { proposal -> item(key = "review:${proposal.id}") {
+                        ReminderReview(proposal, state.busy, model::setProposalPriority)
+                    } }
+                    state.savedReceipt?.let { receipt -> item {
+                        val saved = state.reminders.find { it.id == receipt.reminderId }
+                        SavedReminderCard(receipt.title, saved?.nextDueAt, saved != null, model::viewSavedReminder)
+                    } }
+                    if (hasPendingMessage) item(key = "pending-message") { PendingConversationMessage(state.pendingMessage) }
+                    state.composerProgress?.takeUnless { it == ComposerProgress.TRANSCRIBING || it == ComposerProgress.SAVING }?.let { progress -> item {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(progress.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } }
+                    state.composerError?.let { error -> item {
+                        Column {
+                            Text(error, color = MaterialTheme.colorScheme.error)
+                            state.failedRequest?.let { failed ->
+                                Text(failed, style = MaterialTheme.typography.bodyMedium)
+                                Row {
+                                    TextButton(enabled = !state.busy && draft.isBlank(), onClick = model::retryFailedRequest) { Text("Retry") }
+                                    TextButton(enabled = !state.busy, onClick = {
+                                        draft = if (draft.isBlank()) failed else "$draft\n$failed"
+                                        model.clearFailedRequest(); draftFocus.requestFocus(); keyboard?.show()
+                                    }) { Text("Edit") }
+                                }
+                            }
+                        }
+                    } }
                 }
-                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = draft, onValueChange = { draft = it },
-                            modifier = Modifier.weight(1f).onFocusChanged { draftFocused = it.isFocused },
-                            label = { Text("Reminder") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { sendDraft() }))
-                        IconButton(enabled = draft.isNotBlank() && !state.busy, onClick = sendDraft) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
+                Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 1.dp) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedTextField(value = draft, onValueChange = { draft = it }, enabled = !state.busy,
+                                modifier = Modifier.weight(1f).focusRequester(draftFocus).onFocusChanged { draftFocused = it.isFocused },
+                                label = { Text(if (state.proposal != null) "Ask for a change" else "Reminder") },
+                                singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { sendDraft() }))
+                            IconButton(enabled = draft.isNotBlank() && !state.busy, onClick = sendDraft) {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
+                            }
+                            if (state.proposal != null) IconButton(enabled = !state.busy, onClick = {
+                                focusManager.clearFocus(); onHaptic(); onMic()
+                            }) { Icon(Icons.Default.Mic, contentDescription = "Speak a change") }
                         }
-                    }
-                    if (!imeVisible) FilledTonalButton(enabled = !state.busy, onClick = { focusManager.clearFocus(); onHaptic(); onMic() },
-                        modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.Mic, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (state.turns.isEmpty()) "Speak reminder" else "Speak")
+                        state.proposal?.let { proposal ->
+                            val now by produceState(System.currentTimeMillis(), proposal.id) {
+                                while (true) { value = System.currentTimeMillis(); delay(1_000) }
+                            }
+                            ReminderSubmission(proposal.action, !proposal.review?.recipients.isNullOrEmpty() ||
+                                state.reminders.any { it.id == proposal.targetId && it.sharedId != null }, state.busy,
+                                state.composerProgress == ComposerProgress.SAVING, draft.isNotBlank(),
+                                state.reviewNeedsUpdate || (proposal.expiresAt?.let { now >= it } == true),
+                                onConfirm = { onHaptic(); onConfirm() }, onDiscard = requestNewReminder,
+                                onUpdate = { draftFocus.requestFocus(); keyboard?.show() })
+                        }
+                        if (state.proposal == null && !imeVisible) FilledTonalButton(enabled = !state.busy,
+                            onClick = { focusManager.clearFocus(); onHaptic(); onMic() }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Mic, contentDescription = null); Spacer(Modifier.width(8.dp)); Text("Speak reminder")
+                        }
                     }
                 }
             }
@@ -614,6 +570,10 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                 onSignOut = model::signOut)
         }
     }
+    if (discardDraft) AlertDialog(onDismissRequest = { discardDraft = false },
+        title = { Text("Discard this draft?") }, text = { Text("Your conversation and unsent changes will be cleared.") },
+        confirmButton = { TextButton(enabled = !state.busy, onClick = { discardDraft = false; startNewReminder() }) { Text("Discard draft") } },
+        dismissButton = { TextButton(onClick = { discardDraft = false }) { Text("Keep editing") } })
     if (state.uid != null && state.snoozeReminderId != null) AlertDialog(
         onDismissRequest = model::closeSnoozeChooser,
         title = { Text("Remind me later") },
@@ -956,3 +916,4 @@ private fun EmptyState(title: String, subtitle: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
+

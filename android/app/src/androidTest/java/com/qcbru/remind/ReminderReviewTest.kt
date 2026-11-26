@@ -15,21 +15,11 @@ class ReminderReviewTest {
     @Test fun unsentCorrectionBlocksSubmission() {
         var saves = 0
         compose.setContent { MaterialTheme {
-            ReminderSubmission("create", false, false, false, true, false, { saves++ }, {})
+            ReminderSubmission("create", false, false, false, true, { saves++ })
         } }
         compose.onNodeWithText("Create reminder").assertIsNotEnabled()
         compose.onNodeWithText("Send or clear your changes first.").assertExists()
         assertEquals(0, saves)
-    }
-
-    @Test fun expiredReviewOffersUpdateInsteadOfSaving() {
-        var updates = 0
-        compose.setContent { MaterialTheme {
-            ReminderSubmission("edit", false, false, false, false, true, {}, { updates++ })
-        } }
-        compose.onNodeWithText("Save changes").assertIsNotEnabled()
-        compose.onNodeWithText("Ask for an updated review").performClick()
-        assertEquals(1, updates)
     }
 
     @Test fun savingLocksSubmissionAndPriority() {
@@ -39,7 +29,7 @@ class ReminderReviewTest {
         compose.setContent { MaterialTheme {
             androidx.compose.foundation.layout.Column {
                 ReminderReview(proposal, true, onPriority = { changes++ })
-                ReminderSubmission("create", false, true, true, false, false, {}, {})
+                ReminderSubmission("create", false, true, true, false, {})
             }
         } }
         compose.onNodeWithText("Saving…").assertIsNotEnabled()
@@ -57,7 +47,7 @@ class ReminderReviewTest {
 
     @Test fun destructiveSharedActionIsExplicit() {
         compose.setContent { MaterialTheme {
-            ReminderSubmission("delete", true, false, false, false, false, {}, {})
+            ReminderSubmission("delete", true, false, false, false, {})
         } }
         compose.onNodeWithText("Delete for everyone").assertIsEnabled()
     }

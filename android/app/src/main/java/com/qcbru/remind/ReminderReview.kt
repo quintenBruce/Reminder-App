@@ -78,16 +78,11 @@ internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Bool
 
 @Composable
 internal fun ReminderSubmission(action: String, shared: Boolean, busy: Boolean, saving: Boolean,
-    hasUnsentChanges: Boolean, needsUpdate: Boolean, onConfirm: () -> Unit,
-    onUpdate: () -> Unit) {
+    hasUnsentChanges: Boolean, onConfirm: () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (needsUpdate) {
-            Text("This review needs updating before it can be saved.", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error)
-            TextButton(enabled = !busy, onClick = onUpdate) { Text("Ask for an updated review") }
-        } else if (hasUnsentChanges) Text("Send or clear your changes first.", style = MaterialTheme.typography.bodySmall)
+        if (hasUnsentChanges) Text("Send or clear your changes first.", style = MaterialTheme.typography.bodySmall)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Button(onClick = onConfirm, modifier = Modifier.fillMaxWidth(), enabled = !busy && !hasUnsentChanges && !needsUpdate,
+            Button(onClick = onConfirm, modifier = Modifier.fillMaxWidth(), enabled = !busy && !hasUnsentChanges,
                 colors = if (action == "delete") ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                     else ButtonDefaults.buttonColors()) {
                 if (saving) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }

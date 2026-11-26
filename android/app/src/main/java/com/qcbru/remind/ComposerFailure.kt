@@ -1,15 +1,11 @@
 package com.qcbru.remind
 
 import com.google.firebase.functions.FirebaseFunctionsException
-import com.qcbru.remind.data.Proposal
 import com.qcbru.remind.data.Reminder
 
 internal fun requestMatches(request: Long, activeRequest: Long, uid: String?, activeUid: String?,
     scope: String, activeScope: String?): Boolean =
     request == activeRequest && uid != null && uid == activeUid && scope == activeScope
-
-internal fun proposalNeedsUpdate(proposal: Proposal, rejected: Boolean, attemptedId: String?, now: Long): Boolean =
-    rejected || (attemptedId != proposal.id && proposal.expiresAt?.let { it <= now } == true)
 
 internal fun receiptReminder(receipt: SavedReminderReceipt, reminders: List<Reminder>): Reminder? =
     reminders.find { it.id == receipt.reminderId &&
@@ -27,9 +23,9 @@ internal fun classifyComposerFailure(reason: String?, code: String?, message: St
     val detail = message.lowercase()
     return when {
         reason == "proposal_expired" || "proposal expired" in detail ->
-            ComposerFailure("This review expired. Ask for an updated review.", true)
+            ComposerFailure("Proposal expired. Please ask again.", true)
         reason == "reminder_changed" || "reminder changed" in detail ->
-            ComposerFailure("This reminder changed elsewhere. Ask for an updated review.", true)
+            ComposerFailure("Reminder changed. Please ask again.", true)
         reason == "schedule_passed" || "proposed time has passed" in detail ->
             ComposerFailure("The proposed time has passed. Ask for a new time.", true)
         reason == "conversation_abandoned" || "conversation was abandoned" in detail ->

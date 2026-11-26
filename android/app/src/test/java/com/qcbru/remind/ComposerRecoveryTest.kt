@@ -1,22 +1,11 @@
 package com.qcbru.remind
 
-import com.qcbru.remind.data.Proposal
 import com.qcbru.remind.data.Reminder
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerRecoveryTest {
-    private val proposal = Proposal("p1", "create", "Water plants", emptyList(), null, null, expiresAt = 100L)
-
-    @Test fun expiredDraftRequiresReviewButUnknownSaveCanRetrySameId() {
-        assertTrue(proposalNeedsUpdate(proposal, false, null, 100L))
-        assertFalse(proposalNeedsUpdate(proposal, false, "p1", 200L))
-        assertTrue(proposalNeedsUpdate(proposal, true, "p1", 200L))
-        assertTrue(proposalNeedsUpdate(proposal.copy(id = "p2"), false, "p1", 200L))
-        assertFalse(proposalNeedsUpdate(proposal.copy(expiresAt = null), false, null, 200L))
-    }
-
     @Test fun saveReceiptWaitsForCommittedSchedule() {
         val reminder = Reminder("r", "Plants", "", JSONObject(), "active", 1000L,
             null, null, null, null, null, 1L, 100L)

@@ -36,7 +36,6 @@ data class SavedReminderReceipt(val reminderId: String?, val title: String, val 
 data class RemindUiState(
     val failedRequest: String? = null,
     val composerError: String? = null,
-    val reviewNeedsUpdate: Boolean = false,
     val attemptedProposalId: String? = null,
     val savedReceipt: SavedReminderReceipt? = null,
     val viewReminderId: String? = null,
@@ -133,7 +132,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         val opener = openers.next()
         mutable.update { it.copy(uid = uid, email = email, conversationId = fresh, conversationOpener = opener, turns = emptyList(),
             pendingMessage = null, composerProgress = null, busy = false, failedRequest = null,
-            composerError = null, reviewNeedsUpdate = false, attemptedProposalId = null, savedReceipt = null, viewReminderId = null,
+            composerError = null, attemptedProposalId = null, savedReceipt = null, viewReminderId = null,
             detailReminderId = null, selectedSession = null, sessions = emptyList(), savedTurns = emptyList(), historyLoading = false, historyError = null,
             pendingSyncIds = store.pending(uid).map { action -> action.reminderId }.toSet(),
             profileReady = prefs.contains("profile_username:$uid"), profileLoaded = prefs.contains("profile_username:$uid"),
@@ -378,7 +377,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
                     (item as? Map<*, *>)?.let { (it["displayName"] as? String ?: "") to (it["username"] as? String ?: "") }
                 } ?: emptyList()
                 mutable.update { it.copy(turns = it.turns + (message to if (proposal == null) reply else ""), proposal = proposal,
-                    composerProgress = null, pendingMessage = null, reviewNeedsUpdate = false, attemptedProposalId = null,
+                    composerProgress = null, pendingMessage = null, attemptedProposalId = null,
                     recipientChoices = choices, matchName = result["matchName"] as? String ?: "", originalText = result["originalText"] as? String ?: "",
                     speak = if (spoken && it.spokenReplies) reply else null) }
                 if (reply.isNotBlank()) completionHaptics.tryEmit(Unit)
@@ -428,11 +427,6 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         if (current.busy && !(message != null && current.composerProgress == ComposerProgress.TRANSCRIBING)) return
         val proposal = current.proposal ?: return
         if (current.failedRequest != null) return
-        if (proposalNeedsUpdate(proposal, current.reviewNeedsUpdate, current.attemptedProposalId, System.currentTimeMillis())) {
-            mutable.update { it.copy(reviewNeedsUpdate = true, composerError = "This review expired. Ask for an updated review.",
-                busy = false, composerProgress = null, pendingMessage = null) }
-            return
-        }
         val request = ++composerRequest
         fun sameRequest() = requestMatches(request, composerRequest, uid, mutable.value.uid, current.conversationId, mutable.value.conversationId)
         mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.SAVING, pendingMessage = message,
@@ -450,8 +444,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
                 completionHaptics.tryEmit(Unit)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { if (sameRequest()) {
-                val failure = composerFailure(error)
-                mutable.update { it.copy(composerError = failure.message, reviewNeedsUpdate = failure.needsReview) }
+                notice(error.message ?: "Could not save")
             } }
             finally { if (sameRequest()) mutable.update { it.copy(busy = false, composerProgress = null, pendingMessage = null) } }
         }
@@ -487,7 +480,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         val opener = openers.next()
         mutable.update { it.copy(conversationId = fresh, conversationOpener = opener, turns = emptyList(), proposal = null, speak = null,
             recipientChoices = emptyList(), matchName = "", originalText = "", notice = "", failedRequest = null,
-            composerError = null, reviewNeedsUpdate = false, attemptedProposalId = null, savedReceipt = null) }
+            composerError = null, attemptedProposalId = null, savedReceipt = null) }
     }
 
     fun act(reminder: Reminder, action: String) {

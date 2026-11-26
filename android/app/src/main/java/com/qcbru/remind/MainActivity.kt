@@ -473,15 +473,10 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                             }) { Icon(Icons.Default.Mic, contentDescription = "Speak a change") }
                         }
                         state.proposal?.let { proposal ->
-                            val now by produceState(System.currentTimeMillis(), proposal.id) {
-                                while (true) { value = System.currentTimeMillis(); delay(1_000) }
-                            }
                             ReminderSubmission(proposal.action, !proposal.review?.recipients.isNullOrEmpty() ||
                                 state.reminders.any { it.id == proposal.targetId && it.sharedId != null }, state.busy,
                                 state.composerProgress == ComposerProgress.SAVING, draft.isNotBlank() || state.failedRequest != null,
-                                proposalNeedsUpdate(proposal, state.reviewNeedsUpdate, state.attemptedProposalId, now),
-                                onConfirm = { onHaptic(); onConfirm() },
-                                onUpdate = { draftFocus.requestFocus(); keyboard?.show() })
+                                onConfirm = { onHaptic(); onConfirm() })
                         }
                         if (state.proposal == null && !imeVisible) FilledTonalButton(enabled = !state.busy,
                             onClick = { focusManager.clearFocus(); onHaptic(); onMic() }, modifier = Modifier.fillMaxWidth()) {

@@ -349,14 +349,6 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
     val focusManager = LocalFocusManager.current
     var draft by rememberSaveable(state.uid, state.conversationId) { mutableStateOf("") }
     val draftFocus = remember { FocusRequester() }
-    var discardDraft by remember { mutableStateOf(false) }
-    val startNewReminder = {
-        if (model.startFreshConversation()) { draft = ""; keyboard?.hide(); focusManager.clearFocus() }
-    }
-    val requestNewReminder = {
-        if (draft.isNotBlank() || state.turns.isNotEmpty() || state.proposal != null) discardDraft = true
-        else startNewReminder()
-    }
     val conversationList = rememberLazyListState()
     var lastScrolledResponse by rememberSaveable { mutableStateOf("") }
     var draftFocused by remember { mutableStateOf(false) }
@@ -422,10 +414,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                     contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     item {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) { ScreenHeading("New reminder", "Type or speak your reminder.") }
-                            TextButton(enabled = !state.busy, onClick = requestNewReminder) { Text("New reminder") }
-                        }
+                        ScreenHeading("Create reminder", "Type or speak your reminder.")
                     }
                     if (state.conversationOpener.isNotBlank()) item { AssistantMessage(state.conversationOpener) }
                     items(state.turns) { (user, assistant) -> ConversationTurn(user, assistant) }
@@ -491,7 +480,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                                 state.reminders.any { it.id == proposal.targetId && it.sharedId != null }, state.busy,
                                 state.composerProgress == ComposerProgress.SAVING, draft.isNotBlank() || state.failedRequest != null,
                                 proposalNeedsUpdate(proposal, state.reviewNeedsUpdate, state.attemptedProposalId, now),
-                                onConfirm = { onHaptic(); onConfirm() }, onDiscard = requestNewReminder,
+                                onConfirm = { onHaptic(); onConfirm() },
                                 onUpdate = { draftFocus.requestFocus(); keyboard?.show() })
                         }
                         if (state.proposal == null && !imeVisible) FilledTonalButton(enabled = !state.busy,
@@ -617,8 +606,6 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                 onSignOut = model::signOut)
         }
     }
-    if (discardDraft) DiscardDraftDialog(state.busy,
-        onDiscard = { discardDraft = false; startNewReminder() }, onKeep = { discardDraft = false })
     if (state.uid != null && state.snoozeReminderId != null) AlertDialog(
         onDismissRequest = model::closeSnoozeChooser,
         title = { Text("Remind me later") },

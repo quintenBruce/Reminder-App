@@ -26,14 +26,6 @@ internal fun proposalActionLabel(action: String, shared: Boolean = false): Strin
 }
 
 @Composable
-internal fun DiscardDraftDialog(busy: Boolean, onDiscard: () -> Unit, onKeep: () -> Unit) {
-    AlertDialog(onDismissRequest = onKeep, title = { Text("Discard this draft?") },
-        text = { Text("Your conversation and unsent changes will be cleared.") },
-        confirmButton = { TextButton(enabled = !busy, onClick = onDiscard) { Text("Discard draft") } },
-        dismissButton = { TextButton(onClick = onKeep) { Text("Keep editing") } })
-}
-
-@Composable
 internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Boolean) -> Unit, timeZoneRevision: Int = 0) {
     var expanded by rememberSaveable(proposal.id) { mutableStateOf(false) }
     val review = proposal.review
@@ -86,7 +78,7 @@ internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Bool
 
 @Composable
 internal fun ReminderSubmission(action: String, shared: Boolean, busy: Boolean, saving: Boolean,
-    hasUnsentChanges: Boolean, needsUpdate: Boolean, onConfirm: () -> Unit, onDiscard: () -> Unit,
+    hasUnsentChanges: Boolean, needsUpdate: Boolean, onConfirm: () -> Unit,
     onUpdate: () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (needsUpdate) {
@@ -101,7 +93,6 @@ internal fun ReminderSubmission(action: String, shared: Boolean, busy: Boolean, 
                 if (saving) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
                 Text(if (saving) "Saving…" else proposalActionLabel(action, shared))
             }
-            TextButton(enabled = !busy, onClick = onDiscard) { Text("Discard draft") }
         }
     }
 }

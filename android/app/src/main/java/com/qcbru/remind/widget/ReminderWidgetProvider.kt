@@ -27,9 +27,10 @@ class ReminderWidgetProvider : AppWidgetProvider() {
             if (ids.isEmpty()) return
             val uid = context.getSharedPreferences("remind", Context.MODE_PRIVATE).getString("uid", null)
             val store = (context.applicationContext as RemindApplication).store
+            val pendingIds = uid?.let { store.pending(it).map { action -> action.reminderId }.toSet() }.orEmpty()
             val reminders = uid?.let { store.reminders(it) }.orEmpty().filter { it.active || it.currentAlert }
                 .sortedWith(compareByDescending<com.qcbru.remind.data.Reminder> { it.currentAlert }
-                    .thenBy { it.nextDueAt ?: Long.MAX_VALUE }).take(3)
+                    .thenBy { it.nextDueAt ?: Long.MAX_VALUE }.thenBy { it.id }).take(3)
             for (widgetId in ids) {
                 val views = RemoteViews(context.packageName, R.layout.widget_reminders)
                 views.setTextViewText(R.id.widget_status, when {
@@ -51,7 +52,8 @@ class ReminderWidgetProvider : AppWidgetProvider() {
                     val due = reminder.nextDueAt
                     val whenText = due?.let { dateLabel(it) }
                         ?: "Awaiting Done"
-                    views.setTextViewText(details[index], if (reminder.currentAlert) "Needs attention · $whenText" else whenText)
+                    val detail = if (reminder.currentAlert) "Needs attention · $whenText" else whenText
+                    views.setTextViewText(details[index], if (reminder.id in pendingIds) "$detail · Waiting to sync" else detail)
                     views.setOnClickPendingIntent(titles[index], activity(context, "open", uid, reminder.id, null))
                     val occurrence = reminder.occurrenceId
                     views.setViewVisibility(dones[index], if (reminder.currentAlert && occurrence != null) View.VISIBLE else View.GONE)

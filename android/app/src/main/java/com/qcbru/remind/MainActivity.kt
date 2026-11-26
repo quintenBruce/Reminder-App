@@ -132,6 +132,8 @@ import com.qcbru.remind.data.PushSync
 import com.qcbru.remind.data.RemindRepository
 import com.qcbru.remind.data.calendarSnoozeOptions
 import com.qcbru.remind.data.dateLabel
+import com.qcbru.remind.data.groupUpcomingReminders
+import com.qcbru.remind.data.recurrenceScheduleLabel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -345,7 +347,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
     val keyboard = LocalSoftwareKeyboardController.current
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val focusManager = LocalFocusManager.current
-    var draft by rememberSaveable { mutableStateOf("") }
+    var draft by rememberSaveable(state.uid, state.conversationId) { mutableStateOf("") }
     val draftFocus = remember { FocusRequester() }
     var discardDraft by remember { mutableStateOf(false) }
     val startNewReminder = {
@@ -436,11 +438,11 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                         }
                     }
                     state.proposal?.let { proposal -> item(key = "review:${proposal.id}") {
-                        ReminderReview(proposal, state.busy, model::setProposalPriority)
+                        ReminderReview(proposal, state.busy || state.attemptedProposalId == proposal.id, model::setProposalPriority, state.timeZoneRevision)
                     } }
                     state.savedReceipt?.let { receipt -> item {
-                        val saved = state.reminders.find { it.id == receipt.reminderId }
-                        SavedReminderCard(receipt.title, saved?.nextDueAt, saved != null, model::viewSavedReminder)
+                        val saved = receiptReminder(receipt, state.reminders)
+                        SavedReminderCard(receipt.title, saved?.nextDueAt, saved != null, model::viewSavedReminder, state.timeZoneRevision)
                     } }
                     if (hasPendingMessage) item(key = "pending-message") { PendingConversationMessage(state.pendingMessage) }
                     state.composerProgress?.takeUnless { it == ComposerProgress.TRANSCRIBING || it == ComposerProgress.SAVING }?.let { progress -> item {
@@ -487,8 +489,8 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                             }
                             ReminderSubmission(proposal.action, !proposal.review?.recipients.isNullOrEmpty() ||
                                 state.reminders.any { it.id == proposal.targetId && it.sharedId != null }, state.busy,
-                                state.composerProgress == ComposerProgress.SAVING, draft.isNotBlank(),
-                                state.reviewNeedsUpdate || (proposal.expiresAt?.let { now >= it } == true),
+                                state.composerProgress == ComposerProgress.SAVING, draft.isNotBlank() || state.failedRequest != null,
+                                proposalNeedsUpdate(proposal, state.reviewNeedsUpdate, state.attemptedProposalId, now),
                                 onConfirm = { onHaptic(); onConfirm() }, onDiscard = requestNewReminder,
                                 onUpdate = { draftFocus.requestFocus(); keyboard?.show() })
                         }
@@ -499,40 +501,85 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                     }
                 }
             }
-            "Upcoming" -> PullToRefreshBox(isRefreshing = state.refreshing,
-                onRefresh = model::refresh, modifier = Modifier.fillMaxSize().padding(padding)) { LazyColumn(Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val upcoming = state.reminders.filter { it.active && it.title.contains(search, true) && (filter == "All" || (filter == "Shared") == (it.sharedId != null)) }
-                    .sortedBy { it.nextDueAt }
-                item {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("All", "Personal", "Shared").forEach { label ->
-                            FilterChip(selected = filter == label, onClick = { filter = label }, label = { Text(label) })
+            "Upcoming" -> {
+                val now by produceState(ZonedDateTime.now(), state.timeZoneRevision) {
+                    while (true) { value = ZonedDateTime.now(); delay(60_000L - System.currentTimeMillis() % 60_000L) }
+                }
+                val groups = groupUpcomingReminders(state.reminders.filter {
+                    it.title.contains(search, true) && (filter == "All" || (filter == "Shared") == (it.sharedId != null))
+                }, now)
+                val upcoming = groups.flatMap { it.reminders }
+                val upcomingList = rememberLazyListState()
+                LaunchedEffect(state.viewReminderId) {
+                    if (state.viewReminderId != null) { filter = "All"; search = "" }
+                }
+                LaunchedEffect(state.viewReminderId, groups) {
+                    val targetId = state.viewReminderId ?: return@LaunchedEffect
+                    var index = 2
+                    for (group in groups) {
+                        index++
+                        val position = group.reminders.indexOfFirst { it.id == targetId }
+                        if (position >= 0) {
+                            snapshotFlow { upcomingList.layoutInfo.totalItemsCount }.first { it > index + position }
+                            upcomingList.animateScrollToItem(index + position)
+                            model.clearViewReminderTarget()
+                            break
+                        }
+                        index += group.reminders.size
+                    }
+                }
+                PullToRefreshBox(isRefreshing = state.refreshing, onRefresh = model::refresh,
+                    modifier = Modifier.fillMaxSize().padding(padding)) {
+                    LazyColumn(Modifier.fillMaxSize(), state = upcomingList,
+                        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        item {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("All", "Personal", "Shared").forEach { label ->
+                                    FilterChip(selected = filter == label, onClick = { filter = label }, label = { Text(label) })
+                                }
+                            }
+                            ScreenHeading("Upcoming", "Scheduled reminders and items needing attention.")
+                            Spacer(Modifier.height(18.dp))
+                            OutlinedTextField(search, { search = it }, leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                                label = { Text("Search reminders") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            Spacer(Modifier.height(18.dp))
+                            Text("${upcoming.size} ${if (upcoming.size == 1) "REMINDER" else "REMINDERS"}",
+                                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (state.viewReminderId != null) item {
+                            Column {
+                                Text(if (state.refreshing) "Refreshing your saved reminder…" else if (upcoming.any { it.id == state.viewReminderId })
+                                    "Your saved reminder" else "This reminder is not available in Upcoming. It may have completed or been removed.")
+                                if (!state.refreshing && upcoming.none { it.id == state.viewReminderId }) Row {
+                                    TextButton(onClick = model::refresh) { Text("Refresh") }
+                                    TextButton(onClick = model::clearViewReminderTarget) { Text("Dismiss") }
+                                }
+                            }
+                        }
+                        groups.forEach { group ->
+                            item(key = "group:${group.label}") { Text(group.label, style = MaterialTheme.typography.titleMedium) }
+                            items(group.reminders, key = { it.id }) { reminder -> ReminderCard(reminder,
+                                onEdit = { draft = "Change my reminder “${reminder.title}” to "; model.setTab("Ask") },
+                                onHistory = { model.openHistory(reminder.id) }, onDelete = { deleting = reminder },
+                                onLeave = { leaving = reminder }, onPriority = { model.priorityOverride(reminder, it) },
+                                waitingToSync = reminder.id in state.pendingSyncIds, timeZoneRevision = state.timeZoneRevision,
+                                onAction = { onHaptic(); model.act(reminder, it) }) }
+                        }
+                        if (upcoming.isEmpty()) item {
+                            val filtered = search.isNotBlank() || filter != "All"
+                            EmptyState(when {
+                                search.isNotBlank() -> "No matching reminders"
+                                filter == "Shared" -> "No shared reminders"
+                                filter == "Personal" -> "No personal reminders"
+                                else -> "Nothing scheduled yet"
+                            }, if (filtered) "Try another search or clear your filters." else "Create a reminder to get started.")
+                            Button(onClick = { if (filtered) { search = ""; filter = "All" } else model.setTab("Ask") },
+                                modifier = Modifier.fillMaxWidth()) { Text(if (filtered) "Clear filters" else "Create reminder") }
                         }
                     }
-                    ScreenHeading("Upcoming", "Scheduled reminders and items needing attention.")
-                    Spacer(Modifier.height(18.dp))
-                    OutlinedTextField(search, { search = it },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        label = { Text("Search reminders") },
-                        modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    Spacer(Modifier.height(18.dp))
-                    Text("${upcoming.size} ${if (upcoming.size == 1) "REMINDER" else "REMINDERS"}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                items(upcoming, key = { it.id }) { reminder -> ReminderCard(reminder,
-                    onEdit = { draft = "Change my reminder “${reminder.title}” to "; model.setTab("Ask") },
-                    onHistory = { model.openHistory(reminder.id) }, onDelete = { deleting = reminder },
-                    onLeave = { leaving = reminder }, onPriority = { model.priorityOverride(reminder, it) },
-                    onAction = { onHaptic(); model.act(reminder, it) }) }
-                if (upcoming.isEmpty()) item {
-                    EmptyState(if (search.isBlank()) "Nothing scheduled yet" else "No matching reminders",
-                        if (search.isBlank()) "Create a reminder to get started."
-                        else "Try a different search.")
-                }
-            } }
+            }
             "History" -> PullToRefreshBox(isRefreshing = state.refreshing,
                 onRefresh = model::refresh, modifier = Modifier.fillMaxSize().padding(padding)) { LazyColumn(Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 28.dp),
@@ -543,7 +590,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                     onEdit = { draft = "Change my reminder “${reminder.title}” to "; model.setTab("Ask") },
                     onHistory = { model.openHistory(reminder.id) }, onDelete = { deleting = reminder },
                     onLeave = { leaving = reminder }, onPriority = { model.priorityOverride(reminder, it) },
-                    onAction = { model.act(reminder, it) }) }
+                    waitingToSync = reminder.id in state.pendingSyncIds, timeZoneRevision = state.timeZoneRevision, onAction = { model.act(reminder, it) }) }
                 if (past.isEmpty() && state.events.isEmpty()) item {
                     EmptyState("No history yet", "Completed reminders and actions appear here.")
                 }
@@ -570,10 +617,8 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
                 onSignOut = model::signOut)
         }
     }
-    if (discardDraft) AlertDialog(onDismissRequest = { discardDraft = false },
-        title = { Text("Discard this draft?") }, text = { Text("Your conversation and unsent changes will be cleared.") },
-        confirmButton = { TextButton(enabled = !state.busy, onClick = { discardDraft = false; startNewReminder() }) { Text("Discard draft") } },
-        dismissButton = { TextButton(onClick = { discardDraft = false }) { Text("Keep editing") } })
+    if (discardDraft) DiscardDraftDialog(state.busy,
+        onDiscard = { discardDraft = false; startNewReminder() }, onKeep = { discardDraft = false })
     if (state.uid != null && state.snoozeReminderId != null) AlertDialog(
         onDismissRequest = model::closeSnoozeChooser,
         title = { Text("Remind me later") },
@@ -637,7 +682,15 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
         title = { Text("Conversations") },
         text = { Column(Modifier.height(350.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (state.sessions.isEmpty()) {
+            if (state.historyLoading) {
+                CircularProgressIndicator(Modifier.size(24.dp))
+                Text("Loading conversations…")
+            }
+            state.historyError?.let {
+                Text(it, color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = model::retryHistory) { Text("Retry") }
+            }
+            if (!state.historyLoading && state.historyError == null && state.sessions.isEmpty()) {
                 Text("No saved conversations for this reminder yet.",
                     style = MaterialTheme.typography.bodyMedium)
             } else {
@@ -658,6 +711,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
             }
             if (state.savedTurns.isNotEmpty()) HorizontalDivider()
             state.savedTurns.forEach { (user, assistant) -> ConversationTurn(user, assistant) }
+            if (!state.historyLoading && state.historyError == null && state.selectedSession != null && state.savedTurns.isEmpty()) Text("No messages in this conversation.")
             if (state.selectedSession != null) TextButton(onClick = { deleteSession = true }) {
                 Icon(Icons.Default.DeleteOutline, contentDescription = null,
                     modifier = Modifier.size(18.dp))
@@ -672,7 +726,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
 
 @Composable
 internal fun ReminderCard(reminder: Reminder, onEdit: () -> Unit, onHistory: () -> Unit,
-    onDelete: () -> Unit, onAction: (String) -> Unit, onLeave: () -> Unit = {}, onPriority: (Boolean?) -> Unit = {}) {
+    onDelete: () -> Unit, onAction: (String) -> Unit, onLeave: () -> Unit = {}, onPriority: (Boolean?) -> Unit = {}, waitingToSync: Boolean = false, timeZoneRevision: Int = 0) {
     var menuExpanded by remember { mutableStateOf(false) }
     var scheduleExpanded by rememberSaveable(reminder.id) { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth(),
@@ -700,7 +754,7 @@ internal fun ReminderCard(reminder: Reminder, onEdit: () -> Unit, onHistory: () 
                         DropdownMenuItem(text = { Text("Conversations") },
                             leadingIcon = { Icon(Icons.Default.ChatBubbleOutline, contentDescription = null) },
                             onClick = { menuExpanded = false; onHistory() })
-                        if (reminder.sharedId != null) DropdownMenuItem(text = { Text("Leave shared reminder") },
+                        if (reminder.sharedId != null) DropdownMenuItem(text = { Text("Leave reminder") },
                             onClick = { menuExpanded = false; onLeave() })
                         DropdownMenuItem(text = { Text("My alerts: normal") }, onClick = { menuExpanded = false; onPriority(false) })
                         DropdownMenuItem(text = { Text("My alerts: priority") }, onClick = { menuExpanded = false; onPriority(true) })
@@ -712,6 +766,8 @@ internal fun ReminderCard(reminder: Reminder, onEdit: () -> Unit, onHistory: () 
                 }
             }
             if (reminder.sharedId != null) Text("Shared · ${reminder.participantNames.joinToString()}", style = MaterialTheme.typography.bodySmall)
+            if (waitingToSync) Text("Waiting to sync", style = MaterialTheme.typography.labelMedium)
+            recurrenceScheduleLabel(reminder.rule)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             if (reminder.priority) { Text("Priority alarm", style = MaterialTheme.typography.labelMedium); PriorityAccessButton() }
             if (reminder.notes.isNotBlank()) Text(reminder.notes,
                 style = MaterialTheme.typography.bodyMedium,
@@ -764,6 +820,11 @@ internal fun ReminderCard(reminder: Reminder, onEdit: () -> Unit, onHistory: () 
 private fun SettingsScreen(state: RemindUiState, modifier: Modifier, onTheme: (String) -> Unit,
     onSpoken: (Boolean) -> Unit, onNotifications: () -> Unit, onExactAlarms: () -> Unit,
     onSignOut: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val notificationManager = context.getSystemService(android.app.NotificationManager::class.java)
+    val notificationsEnabled = notificationManager.areNotificationsEnabled()
+    val exactAlarmsEnabled = Build.VERSION.SDK_INT < 31 || context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+    val fullscreenEnabled = Build.VERSION.SDK_INT < 34 || notificationManager.canUseFullScreenIntent()
     Column(modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(18.dp)) {
         ScreenHeading("Settings", "Make Remind work the way you like.")
@@ -788,6 +849,9 @@ private fun SettingsScreen(state: RemindUiState, modifier: Modifier, onTheme: (S
                 HorizontalDivider(Modifier.padding(horizontal = 18.dp))
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Notifications", style = MaterialTheme.typography.titleMedium)
+                    Text("Notifications · ${if (notificationsEnabled) "Allowed" else "Off"}")
+                    Text("Exact alarms · ${if (exactAlarmsEnabled) "Allowed" else "Off — local alerts may be delayed"}")
+                    Text("Fullscreen alarms · ${if (fullscreenEnabled) "Allowed" else "Off — uses a normal notification"}")
                     Text("Test delivery and allow accurate local alerts.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -916,4 +980,3 @@ private fun EmptyState(title: String, subtitle: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
-

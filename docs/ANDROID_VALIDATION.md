@@ -1,5 +1,16 @@
 # Android migration validation
 
+## Reminder review and recovery — 2026-11-25
+
+- Replaced the colored confirmation block with a neutral inline review and persistent submission controls, explicit discard confirmation, correction locking, and saved receipts.
+- Added failure recovery, proposal expiry handling (existing ten-minute backend lifetime), same-proposal save retry, account/conversation/request guards, and explicit history loading/error states.
+- Alert dates and spoken review use the device zone; recurring rules retain their original zone. Upcoming is grouped by local date and attention state. Queued offline actions expose pending sync status.
+- Backend/shared tests: 71 passed. TypeScript Functions build passed.
+- Android JVM tests: 34 passed, including recovery policy, stale-response identity checks, committed-receipt timing, device-zone changes, grouping, and DST presentation.
+- Debug application and instrumentation APKs built. Compose tests cover correction/expiry locking, priority/discard locking, explicit discard choice, receipt loading, and shared deletion labels.
+- No connected phone/emulator was available. Instrumentation tests were compiled, not executed; light/dark rendering, large text, keyboard interaction, voice input, live offline reconnection, permission transitions, and two-account delivery still require device acceptance. No Firebase deployment was performed.
+- Manual acceptance: create a reminder; correct its time; verify the old proposal cannot be submitted while correction text remains; save and use View reminder. Repeat with an expired review, network loss during save, a shared edit conflict, and history session switching. Check original recurrence zone versus device-local alert times after travel.
+
 ## Android friends release — 2026-11-21
 
 - Backend TypeScript build: passed.

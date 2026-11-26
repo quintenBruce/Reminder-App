@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.qcbru.remind.data.Proposal
 import com.qcbru.remind.data.dateLabel
+import com.qcbru.remind.data.recurrenceScheduleLabel
 
 internal fun proposalActionLabel(action: String, shared: Boolean = false): String = when (action) {
     "create" -> "Create reminder"
@@ -25,7 +26,15 @@ internal fun proposalActionLabel(action: String, shared: Boolean = false): Strin
 }
 
 @Composable
-internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Boolean) -> Unit) {
+internal fun DiscardDraftDialog(busy: Boolean, onDiscard: () -> Unit, onKeep: () -> Unit) {
+    AlertDialog(onDismissRequest = onKeep, title = { Text("Discard this draft?") },
+        text = { Text("Your conversation and unsent changes will be cleared.") },
+        confirmButton = { TextButton(enabled = !busy, onClick = onDiscard) { Text("Discard draft") } },
+        dismissButton = { TextButton(onClick = onKeep) { Text("Keep editing") } })
+}
+
+@Composable
+internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Boolean) -> Unit, timeZoneRevision: Int = 0) {
     var expanded by rememberSaveable(proposal.id) { mutableStateOf(false) }
     val review = proposal.review
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -42,7 +51,7 @@ internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Bool
                         color = MaterialTheme.colorScheme.primary)
                 }
                 review.recurrence?.takeUnless { it == "Once" }?.let { Text("Repeats · $it${review.repeatTime?.let { time -> " at $time" }.orEmpty()}") }
-                review.scheduleZone?.let { Text("Schedule follows $it", style = MaterialTheme.typography.bodySmall) }
+                recurrenceScheduleLabel(review)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 if (review.recipients.isNotEmpty()) Text("Shared with · ${review.recipients.joinToString()}")
                 review.followUpMinutes?.let { Text("Follow-up · Every $it minutes until Done") }
                 review.notes?.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -85,8 +94,8 @@ internal fun ReminderSubmission(action: String, shared: Boolean, busy: Boolean, 
                 color = MaterialTheme.colorScheme.error)
             TextButton(enabled = !busy, onClick = onUpdate) { Text("Ask for an updated review") }
         } else if (hasUnsentChanges) Text("Send or clear your changes first.", style = MaterialTheme.typography.bodySmall)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onConfirm, modifier = Modifier.weight(1f), enabled = !busy && !hasUnsentChanges && !needsUpdate,
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Button(onClick = onConfirm, modifier = Modifier.fillMaxWidth(), enabled = !busy && !hasUnsentChanges && !needsUpdate,
                 colors = if (action == "delete") ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                     else ButtonDefaults.buttonColors()) {
                 if (saving) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
@@ -98,7 +107,7 @@ internal fun ReminderSubmission(action: String, shared: Boolean, busy: Boolean, 
 }
 
 @Composable
-internal fun SavedReminderCard(title: String, nextDueAt: Long?, synchronized: Boolean, onView: () -> Unit) {
+internal fun SavedReminderCard(title: String, nextDueAt: Long?, synchronized: Boolean, onView: () -> Unit, timeZoneRevision: Int = 0) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Reminder saved", style = MaterialTheme.typography.labelLarge)

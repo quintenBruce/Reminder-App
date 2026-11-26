@@ -46,7 +46,7 @@ fun FriendsScreen(state: RemindUiState, model: RemindViewModel, modifier: Modifi
         Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Friends", style = MaterialTheme.typography.headlineMedium)
             Text("${state.displayName} · @${state.username}")
-            Text("Friends can share reminders with you. Everyone can edit; Done and snooze stay personal.")
+            Text("Friends can share reminders with you. Everyone can edit. Done and snooze affect only you.")
             Button(onClick = {
                 model.shareFriendLink { url ->
                     context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {

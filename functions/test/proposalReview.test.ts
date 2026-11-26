@@ -34,11 +34,23 @@ describe('buildProposalReview', () => {
       timeZone: 'America/Chicago', startAt: '2026-11-23T06:00:00Z' };
     const first = Date.parse('2026-11-24T01:00:00Z');
     const result = buildProposalReview({ ...base, action: 'create', rule, preview: [first], repeatUntilDoneMinutes: 5 });
-    expect(result.review).toMatchObject({ startsAt: first, repeatTime: '7:00 PM Central', followUpMinutes: 5 });
-    expect(result.readback).toContain('Done and snooze apply individually');
+    expect(result.review).toMatchObject({ startsAt: first, repeatTime: '7:00 PM America/Chicago', followUpMinutes: 5,
+      scheduleZone: 'America/Chicago', scheduleHour: 19, scheduleMinute: 0 });
+    expect(result.readback).toContain('Done and snooze affect only you');
     expect(result.readback).toContain('Every 5 minutes until Done');
     const nonCentral = buildProposalReview({ ...base, action: 'create', rule: { ...rule, timeZone: 'America/New_York' } });
-    expect(nonCentral.review).toMatchObject({ repeatTime: null, scheduleZone: 'America/New_York' });
+    expect(nonCentral.review).toMatchObject({ repeatTime: '7:00 PM America/New_York', scheduleZone: 'America/New_York' });
+  });
+
+  it('reads alert instants in the device zone while retaining the recurrence wall clock', () => {
+    const result = buildProposalReview({ ...base, action: 'create', displayTimeZone: 'America/Los_Angeles',
+      rule: { kind: 'daily', hour: 9, minute: 30, timeZone: 'America/New_York', startAt: '2026-07-02T00:00:00Z' },
+      preview: [Date.parse('2026-07-02T13:30:00Z')] });
+    expect(result.review).toMatchObject({ scheduleZone: 'America/New_York', scheduleHour: 9, scheduleMinute: 30 });
+    expect(result.readback).toContain('Daily at 9:30 AM America/New_York');
+    expect(result.readback).toContain('6:30 AM PDT');
+    expect(result.readback).toContain('Alert times below are in America/Los_Angeles');
+    expect(result.readback).not.toContain('Central');
   });
 
   it.each([

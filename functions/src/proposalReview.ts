@@ -26,45 +26,48 @@ function cadence(rule: ScheduleRule): string {
   }
 }
 
-const centralTime = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/Chicago', month: 'short', day: 'numeric', year: 'numeric',
-  hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short',
-});
-
 export function buildProposalReview(input: {
   action: string; title: string | null; notes: string | null; rule: ScheduleRule | null;
   recipients: string[]; preview: number[]; snoozeMinutes: number | null;
   repeatUntilDoneMinutes?: number | null;
+  displayTimeZone?: string;
 }) {
   const { action, title, notes, rule, recipients, preview, snoozeMinutes } = input;
+  const displayZone = input.displayTimeZone ?? 'America/Chicago';
+  const displayTime = new Intl.DateTimeFormat('en-US', {
+    timeZone: displayZone, month: 'short', day: 'numeric', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short',
+  });
   const actionDetail = action === 'delete' ? 'Permanently delete this reminder and its records. This cannot be undone.'
     : action === 'snooze' ? `Remind me again in ${snoozeMinutes} minutes.`
       : action === 'cancel' ? 'Stop future alerts for this reminder.'
         : action === 'done' ? 'Mark this reminder as done.' : null;
   const startsAt = rule && rule.kind !== 'once' ? nextOccurrence(rule, Date.parse(rule.startAt) - 1) : null;
   const whenAt = rule?.kind === 'once' ? Date.parse(rule.at) : null;
-  const scheduleZone = rule && 'timeZone' in rule && rule.timeZone !== 'America/Chicago' ? rule.timeZone : null;
-  const repeatTime = rule && 'timeZone' in rule && !scheduleZone
-    ? `${rule.hour % 12 || 12}:${String(rule.minute).padStart(2, '0')} ${rule.hour < 12 ? 'AM' : 'PM'} Central`
+  const scheduleZone = rule && 'timeZone' in rule ? rule.timeZone : null;
+  const scheduleHour = rule && 'timeZone' in rule ? rule.hour : null;
+  const scheduleMinute = rule && 'timeZone' in rule ? rule.minute : null;
+  const repeatTime = rule && 'timeZone' in rule
+    ? `${rule.hour % 12 || 12}:${String(rule.minute).padStart(2, '0')} ${rule.hour < 12 ? 'AM' : 'PM'} ${rule.timeZone}`
     : null;
   const recurrence = rule && rule.kind !== 'once' ? cadence(rule) : null;
   const endsAt = rule && 'endAt' in rule && rule.endAt ? Date.parse(rule.endAt) : null;
   const followUpMinutes = rule ? input.repeatUntilDoneMinutes ?? null : null;
   const review = { title, notes: notes?.trim() || null, recurrence, startsAt, whenAt, repeatTime, scheduleZone,
-    endsAt, recipients, actionDetail, followUpMinutes };
+    endsAt, recipients, actionDetail, followUpMinutes, scheduleHour, scheduleMinute };
   // Older clients still display the text reply. Android's review card uses the structured fields.
   const readback = [
     title, actionDetail,
-    recurrence && repeatTime && !scheduleZone ? `${recurrence} at ${repeatTime}` : recurrence,
-    scheduleZone ? `Schedule follows ${scheduleZone}. Times below are Central.` : null,
-    whenAt === null ? null : `When: ${centralTime.format(whenAt)}`,
-    startsAt === null ? null : `Starts: ${centralTime.format(startsAt)}`,
+    recurrence && repeatTime ? `${recurrence} at ${repeatTime}` : recurrence,
+    scheduleZone && scheduleZone !== displayZone ? `Schedule follows ${scheduleZone}. Alert times below are in ${displayZone}.` : null,
+    whenAt === null ? null : `When: ${displayTime.format(whenAt)}`,
+    startsAt === null ? null : `Starts: ${displayTime.format(startsAt)}`,
     review.notes ? `Notes: ${review.notes}` : null,
     recipients.length ? `Shared with ${recipients.join(', ')}` : null,
-    recipients.length ? 'Participants can edit. Done and snooze apply individually.' : null,
+    recipients.length ? 'Participants can edit. Done and snooze affect only you.' : null,
     followUpMinutes === null ? null : `Every ${followUpMinutes} minutes until Done.`,
-    ...(whenAt === null ? preview.map(time => centralTime.format(time)) : []),
-    endsAt === null ? null : `Ends ${centralTime.format(endsAt)}`,
+    ...(whenAt === null ? preview.map(time => displayTime.format(time)) : []),
+    endsAt === null ? null : `Ends ${displayTime.format(endsAt)}`,
   ].filter(Boolean).join('\n');
   return { review, readback };
 }

@@ -46,6 +46,21 @@ function seed(p: Proposal) {
 }
 beforeEach(() => fake.data.clear());
 describe('shared reminder transactions', () => {
+  it('replays a committed proposal after expiry instead of creating another reminder', async () => {
+    const p = proposal(); seed(p);
+    const result = await commitShared('a', p, true);
+    fake.data.get(`users/a/proposals/${p.id}`).expiresAt = Date.now() - 1;
+    expect(await commitShared('a', p, true)).toEqual(result);
+    expect([...fake.data.keys()].filter(key => key.startsWith('sharedReminders/'))).toHaveLength(1);
+  });
+
+  it('returns a structured expiry reason for an uncommitted proposal', async () => {
+    const p = proposal(); p.expiresAt = Date.now() - 1; seed(p);
+    await expect(commitShared('a', p, false)).rejects.toMatchObject({
+      code: 'failed-precondition', details: { reason: 'proposal_expired' },
+    });
+  });
+
   it('creates a canonical record and independent personal delivery state; confirmation is idempotent', async () => {
     const p = proposal(); seed(p); const result = await commitShared('a', p, true);
     expect(await commitShared('a', p, true)).toEqual(result);

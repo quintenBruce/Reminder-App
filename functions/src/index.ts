@@ -254,7 +254,7 @@ export const proposeAction = onCall({ region, secrets: [openAiKey], maxInstances
     : friends.filter(f => participantIds.includes(f.uid)).map(f => `${f.displayName} (@${f.username})`);
   const { review, readback } = buildProposalReview({
     action: d.action, title, notes, rule, recipients, preview, snoozeMinutes: d.snoozeMinutes,
-    repeatUntilDoneMinutes: nudgeMinutes,
+    repeatUntilDoneMinutes: nudgeMinutes, displayTimeZone: zone,
   });
   const proposal: Proposal = {
     participantIds, ...(candidate?.sharedId ? { sharedId: candidate.sharedId, sharedVersion: candidate.sharedVersion } : {}),
@@ -422,7 +422,7 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     if (Date.now() > p.expiresAt) {
       const current = await root(uid).collection('reminders').doc(p.targetId).get();
       if (current.exists && !current.get('deletionRequestedAt')) {
-        throw new HttpsError('failed-precondition', 'Proposal expired. Please ask again.');
+        throw new HttpsError('failed-precondition', 'Proposal expired. Please ask again.', { reason: 'proposal_expired' });
       }
     }
     const result = await deleteReminderData(uid, p.targetId, p.baseVersion);
@@ -430,7 +430,7 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     trace.stage('proposal.deletedReminder', { proposalId, reminderId: p.targetId, relatedRecordsRemoved: result.removed });
     return result;
   }
-  if (Date.now() > p.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired. Please ask again.');
+  if (Date.now() > p.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired. Please ask again.', { reason: 'proposal_expired' });
   if (['done', 'dismiss', 'snooze'].includes(p.action)) {
     const result = await applyAction(uid, p.targetId!, p.action as 'done' | 'dismiss' | 'snooze', p.snoozeMinutes, proposalId, p.baseVersion, undefined, p.conversationId);
     await ref.update({ committedResult: result });
@@ -447,12 +447,12 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     const current = freshProposal.data() as Proposal;
     if (current.committedResult) return current.committedResult;
     if (!canConfirmDraft(conversationSnap.get('state'))) {
-      throw new HttpsError('failed-precondition', 'Conversation was abandoned. Please ask again.');
+      throw new HttpsError('failed-precondition', 'Conversation was abandoned. Please ask again.', { reason: 'conversation_abandoned' });
     }
-    if (now > current.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired.');
+    if (now > current.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired.', { reason: 'proposal_expired' });
     const existing = prior?.exists ? record(prior.data()!, prior.id) : null;
     if (p.targetId && (!existing || existing.version !== p.baseVersion)) {
-      throw new HttpsError('failed-precondition', 'Reminder changed. Please ask again.');
+      throw new HttpsError('failed-precondition', 'Reminder changed. Please ask again.', { reason: 'reminder_changed' });
     }
     if (p.action === 'create') {
       const active = await tx.get(root(uid).collection('reminders').where('status', '==', 'active'));
@@ -461,7 +461,7 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     if (p.action === 'create' || p.action === 'edit') {
       if (!p.rule || !p.title) throw new HttpsError('internal', 'Incomplete proposal.');
       const nextDueAt = nextOccurrence(p.rule, now);
-      if (!nextDueAt) throw new HttpsError('failed-precondition', 'The proposed time has passed.');
+      if (!nextDueAt) throw new HttpsError('failed-precondition', 'The proposed time has passed.', { reason: 'schedule_passed' });
       const next: ReminderRecord = {
         priority: typeof request.data?.priority === 'boolean' ? request.data.priority : p.priority === true,
         id: target.id, title: p.title, notes: p.notes ?? '', originalWording: p.originalWording,

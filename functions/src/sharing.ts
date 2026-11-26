@@ -21,11 +21,11 @@ export async function commitShared(uid: string, p: Proposal, priority: boolean) 
     const [fresh, canonical, conv, account] = await Promise.all([tx.get(proposalRef), tx.get(shared(id)), tx.get(conversation), tx.get(user(uid))]);
     if (fresh.get('committedResult')) return fresh.get('committedResult');
     if (!fresh.exists || now > fresh.get('expiresAt') || !canConfirmDraft(conv.get('state')))
-      throw new HttpsError('failed-precondition', 'Proposal expired or abandoned. Ask again.');
+      throw new HttpsError('failed-precondition', 'Proposal expired or abandoned. Ask again.', { reason: 'proposal_expired' });
     if (!account.get('profile')) throw new HttpsError('failed-precondition', 'Complete your profile first.');
     const old = canonical.data();
     if (p.targetId && (!old || !old.participantIds.includes(uid) || old.version !== p.sharedVersion))
-      throw new HttpsError('failed-precondition', 'Shared reminder changed. Ask again.');
+      throw new HttpsError('failed-precondition', 'Shared reminder changed. Ask again.', { reason: 'reminder_changed' });
     const ids: string[] = old?.participantIds ?? [...new Set([uid, ...(p.participantIds || [])])];
     if (ids.length < (old ? 1 : 2) || ids.length > limits.participants) throw new HttpsError('invalid-argument', 'Choose 1–9 friends.');
     const profiles = await Promise.all(ids.map(member => tx.get(user(member))));
@@ -44,7 +44,7 @@ export async function commitShared(uid: string, p: Proposal, priority: boolean) 
       if (active.some(result => result.size >= limits.active)) throw new HttpsError('resource-exhausted', 'A participant has reached the active reminder limit.');
     }
     const due = canceled || preserveDelivery ? null : nextOccurrence(p.rule!, now);
-    if (!canceled && !preserveDelivery && due === null) throw new HttpsError('failed-precondition', 'The proposed time has passed.');
+    if (!canceled && !preserveDelivery && due === null) throw new HttpsError('failed-precondition', 'The proposed time has passed.', { reason: 'schedule_passed' });
     const names = profiles.map(profile => profile.get('profile.displayName') || 'Friend');
     const content = { title: p.title || old?.title, notes: p.notes || '', rule: p.rule || old?.rule,
       repeatUntilDoneMinutes: p.repeatUntilDoneMinutes, priority,

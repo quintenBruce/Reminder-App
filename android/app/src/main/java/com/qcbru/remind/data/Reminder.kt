@@ -85,6 +85,8 @@ data class ProposalReview(
     val repeatTime: String? = null,
     val scheduleZone: String? = null,
     val followUpMinutes: Int? = null,
+    val scheduleHour: Int? = null,
+    val scheduleMinute: Int? = null,
 ) {
     companion object {
         internal fun fromMap(map: Map<*, *>) = ProposalReview(
@@ -99,9 +101,13 @@ data class ProposalReview(
             repeatTime = map["repeatTime"] as? String,
             scheduleZone = map["scheduleZone"] as? String,
             followUpMinutes = (map["followUpMinutes"] as? Number)?.toInt(),
+            scheduleHour = (map["scheduleHour"] as? Number)?.toInt(),
+            scheduleMinute = (map["scheduleMinute"] as? Number)?.toInt(),
         )
     }
 }
+
+data class ConfirmationResult(val reminderId: String?, val action: String, val committedAt: Long? = null)
 
 data class Proposal(
     val id: String,
@@ -112,9 +118,11 @@ data class Proposal(
     val baseVersion: Long?,
     val priority: Boolean = false,
     val review: ProposalReview? = null,
+    val expiresAt: Long? = null,
 ) {
     companion object {
         fun fromMap(map: Map<*, *>): Proposal = Proposal(
+            expiresAt = (map["expiresAt"] as? Number)?.toLong(),
             review = readReview(map),
             priority = map["priority"] as? Boolean ?: false,
             id = map["id"] as String,
@@ -147,17 +155,19 @@ data class Proposal(
             val zone = rule?.get("timeZone") as? String
             val hour = (rule?.get("hour") as? Number)?.toInt()
             val minute = (rule?.get("minute") as? Number)?.toInt()
-            val centralRepeatTime = if (zone == "America/Chicago" && hour != null && minute != null) {
+            val ruleRepeatTime = if (zone != null && hour != null && minute != null) {
                 val displayHour = (hour % 12).takeUnless { it == 0 } ?: 12
-                "$displayHour:${minute.toString().padStart(2, '0')} ${if (hour < 12) "AM" else "PM"} Central"
+                "$displayHour:${minute.toString().padStart(2, '0')} ${if (hour < 12) "AM" else "PM"} $zone"
             } else null
             return base.copy(
                 whenAt = base.whenAt ?: if (kind == "once" || base.recurrence == "Once") parseDate(rule?.get("at")) ?: firstPreview else null,
                 startsAt = base.startsAt ?: start?.let {
                     runCatching { Schedule.next(JSONObject(rule.orEmpty()), it - 1) }.getOrNull()
                 },
-                repeatTime = base.repeatTime ?: centralRepeatTime,
-                scheduleZone = base.scheduleZone ?: zone?.takeUnless { it == "America/Chicago" },
+                repeatTime = ruleRepeatTime ?: base.repeatTime,
+                scheduleZone = base.scheduleZone ?: zone,
+                scheduleHour = base.scheduleHour ?: hour,
+                scheduleMinute = base.scheduleMinute ?: minute,
                 followUpMinutes = base.followUpMinutes ?: (map["repeatUntilDoneMinutes"] as? Number)?.toInt(),
             )
         }

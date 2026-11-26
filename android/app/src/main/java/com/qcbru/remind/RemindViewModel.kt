@@ -31,7 +31,19 @@ enum class ComposerProgress(val label: String) {
     SAVING("Saving…"),
 }
 
+data class SavedReminderReceipt(val reminderId: String?, val title: String, val committedAt: Long? = null)
+
 data class RemindUiState(
+    val failedRequest: String? = null,
+    val composerError: String? = null,
+    val reviewNeedsUpdate: Boolean = false,
+    val attemptedProposalId: String? = null,
+    val savedReceipt: SavedReminderReceipt? = null,
+    val viewReminderId: String? = null,
+    val historyLoading: Boolean = false,
+    val historyError: String? = null,
+    val pendingSyncIds: Set<String> = emptySet(),
+    val timeZoneRevision: Int = 0,
     val profileStatus: String = "Checking your account…",
     val profileChecking: Boolean = true,
     val signingOut: Boolean = false,
@@ -87,6 +99,9 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     private var profileWaiting = false
     private var foreground = false
     private var pendingSnooze: SnoozeRequest? = null
+    private var composerRequest = 0L
+    private var historyRequest = 0L
+    private var historyJob: Job? = null
     private val authListener = FirebaseAuth.AuthStateListener { auth ->
         val user = auth.currentUser
         val verified = user?.isEmailVerified == true && user.providerData.any { it.providerId == "google.com" }
@@ -95,7 +110,10 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
             profileJob?.cancel()
             invitePreviewJob?.cancel()
             repo.stopObserving()
-            mutable.update { it.copy(uid = null, email = "", reminders = emptyList(), proposal = null, profileLoaded = false, profileReady = false, friendsRefreshing = false, friends = emptyList(), preparingFriendLink = false, inviter = null, inviteError = null) }
+            composerRequest++
+            historyRequest++
+            historyJob?.cancel()
+            mutable.update { RenindInitial() }
         }
     }
 
@@ -114,15 +132,18 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         prefs.edit().putString("conversation:$uid", fresh).apply()
         val opener = openers.next()
         mutable.update { it.copy(uid = uid, email = email, conversationId = fresh, conversationOpener = opener, turns = emptyList(),
-            pendingMessage = null, composerProgress = null, busy = false,
+            pendingMessage = null, composerProgress = null, busy = false, failedRequest = null,
+            composerError = null, reviewNeedsUpdate = false, attemptedProposalId = null, savedReceipt = null, viewReminderId = null,
+            detailReminderId = null, selectedSession = null, sessions = emptyList(), savedTurns = emptyList(), historyLoading = false, historyError = null,
+            pendingSyncIds = store.pending(uid).map { action -> action.reminderId }.toSet(),
             profileReady = prefs.contains("profile_username:$uid"), profileLoaded = prefs.contains("profile_username:$uid"),
             displayName = prefs.getString("profile_name:$uid", "") ?: "", username = prefs.getString("profile_username:$uid", "") ?: "",
             proposal = null, reminders = store.reminders(uid), notice = prefs.getString("sync_notice", "") ?: "") }
         loadProfile()
         resolvePendingSnooze()
         prefs.edit().remove("sync_notice").apply()
-        repo.observe(uid, { reminders -> mutable.update { it.copy(reminders = reminders) } },
-            { events -> mutable.update { it.copy(events = events) } }, { error -> notice(error) })
+        repo.observe(uid, { reminders -> if (mutable.value.uid == uid) mutable.update { it.copy(reminders = reminders) } },
+            { events -> if (mutable.value.uid == uid) mutable.update { it.copy(events = events) } }, { error -> if (mutable.value.uid == uid) notice(error) })
         viewModelScope.launch {
             runCatching { repo.initialize() }.onFailure { notice(it.message ?: "Could not initialize history") }
             runCatching { repo.call("ensureAcknowledgmentPolicy") }
@@ -138,10 +159,12 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     private var invitePreviewJob: Job? = null
     private fun accountTask(block: suspend () -> Unit) {
         if (mutable.value.busy) return
+        val uid = mutable.value.uid ?: return
         mutable.update { it.copy(busy = true) }
         viewModelScope.launch {
-            try { block() } catch (error: Exception) { notice(error.message ?: "Request failed") }
-            finally { mutable.update { it.copy(busy = false) } }
+            try { block() } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { if (mutable.value.uid == uid) notice(error.message ?: "Request failed") }
+            finally { if (mutable.value.uid == uid) mutable.update { it.copy(busy = false) } }
         }
     }
     private fun loadProfile() {
@@ -265,7 +288,9 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         if (inviteToken == token && !mutable.value.inviteLoading) closeInvite()
         mutable.update { it.copy(tab = "Friends") }; notice("You are now friends")
     }
-    fun setProposalPriority(priority: Boolean) { mutable.update { it.copy(proposal = it.proposal?.copy(priority = priority)) } }
+    fun setProposalPriority(priority: Boolean) { mutable.update {
+        if (it.busy || it.attemptedProposalId == it.proposal?.id) it else it.copy(proposal = it.proposal?.copy(priority = priority))
+    } }
     fun leave(reminder: Reminder) = accountTask {
         repo.call("leaveSharedReminder", mapOf("reminderId" to reminder.id)); notice("You left the reminder")
     }
@@ -276,9 +301,17 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     fun notificationsAllowed(): Boolean = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(
         getApplication(), Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    fun refreshLocal() { mutable.value.uid?.let { uid -> mutable.update { it.copy(reminders = store.reminders(uid)) } } }
+    fun refreshLocal() { mutable.value.uid?.let { uid ->
+        val syncNotice = prefs.getString("sync_notice", "").orEmpty()
+        mutable.update { it.copy(reminders = store.reminders(uid),
+            pendingSyncIds = store.pending(uid).map { action -> action.reminderId }.toSet(),
+            notice = syncNotice.ifBlank { it.notice }) }
+        if (syncNotice.isNotBlank()) prefs.edit().remove("sync_notice").apply()
+    } }
     fun onResume() {
         foreground = true
+        mutable.update { it.copy(timeZoneRevision = it.timeZoneRevision + 1) }
+        com.qcbru.remind.widget.ReminderWidgetProvider.update(getApplication())
         if (!mutable.value.profileLoaded && profileJob?.isActive != true) loadProfile()
         refreshLocal()
         if (mutable.value.uid != null && notificationsAllowed()) PushSync.enqueue(getApplication())
@@ -302,8 +335,9 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val (reminders, events) = repo.refresh(uid)
                 if (mutable.value.uid == uid) mutable.update { it.copy(reminders = reminders, events = events) }
-            } catch (_: Exception) { notice("Could not refresh. Showing saved reminders.") }
-            finally { mutable.update { it.copy(refreshing = false) } }
+            } catch (error: CancellationException) { throw error }
+            catch (_: Exception) { if (mutable.value.uid == uid) notice("Could not refresh. Showing saved reminders.") }
+            finally { if (mutable.value.uid == uid) mutable.update { it.copy(refreshing = false) } }
         }
     }
 
@@ -330,8 +364,10 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         }
         val conversationId = current.conversationId
         val pendingId = current.proposal?.id
-        fun sameConversation() = mutable.value.uid == uid && mutable.value.conversationId == conversationId
-        mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.THINKING, pendingMessage = message, notice = "") }
+        val request = ++composerRequest
+        fun sameConversation() = requestMatches(request, composerRequest, uid, mutable.value.uid, conversationId, mutable.value.conversationId)
+        mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.THINKING, pendingMessage = message, notice = "",
+            failedRequest = null, composerError = null, savedReceipt = null) }
         viewModelScope.launch {
             try {
                 val result = repo.propose(message, conversationId, TimeZone.getDefault().id, pendingId)
@@ -342,12 +378,13 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
                     (item as? Map<*, *>)?.let { (it["displayName"] as? String ?: "") to (it["username"] as? String ?: "") }
                 } ?: emptyList()
                 mutable.update { it.copy(turns = it.turns + (message to if (proposal == null) reply else ""), proposal = proposal,
-                    composerProgress = null, pendingMessage = null,
+                    composerProgress = null, pendingMessage = null, reviewNeedsUpdate = false, attemptedProposalId = null,
                     recipientChoices = choices, matchName = result["matchName"] as? String ?: "", originalText = result["originalText"] as? String ?: "",
                     speak = if (spoken && it.spokenReplies) reply else null) }
                 if (reply.isNotBlank()) completionHaptics.tryEmit(Unit)
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (sameConversation()) notice(error.message ?: "Request failed") }
+            catch (error: Exception) { if (sameConversation()) mutable.update { it.copy(failedRequest = message,
+                composerError = composerFailure(error).message) } }
             finally { if (sameConversation()) mutable.update { it.copy(busy = false, composerProgress = null, pendingMessage = null) } }
         }
     }
@@ -355,7 +392,8 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     fun transcribe(audioBase64: String) {
         val current = mutable.value
         if (current.uid == null || current.busy) return
-        fun sameConversation() = mutable.value.uid == current.uid && mutable.value.conversationId == current.conversationId
+        val request = ++composerRequest
+        fun sameConversation() = requestMatches(request, composerRequest, current.uid, mutable.value.uid, current.conversationId, mutable.value.conversationId)
         mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.TRANSCRIBING, notice = "") }
         viewModelScope.launch {
             try {
@@ -385,20 +423,48 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     fun confirm() = confirm(null)
 
     private fun confirm(message: String?) {
-        if (mutable.value.busy && !(message != null && mutable.value.composerProgress == ComposerProgress.TRANSCRIBING)) return
-        val proposal = mutable.value.proposal ?: return
-        mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.SAVING, pendingMessage = message, notice = "") }
+        val current = mutable.value
+        val uid = current.uid ?: return
+        if (current.busy && !(message != null && current.composerProgress == ComposerProgress.TRANSCRIBING)) return
+        val proposal = current.proposal ?: return
+        if (current.failedRequest != null) return
+        if (proposalNeedsUpdate(proposal, current.reviewNeedsUpdate, current.attemptedProposalId, System.currentTimeMillis())) {
+            mutable.update { it.copy(reviewNeedsUpdate = true, composerError = "This review expired. Ask for an updated review.",
+                busy = false, composerProgress = null, pendingMessage = null) }
+            return
+        }
+        val request = ++composerRequest
+        fun sameRequest() = requestMatches(request, composerRequest, uid, mutable.value.uid, current.conversationId, mutable.value.conversationId)
+        mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.SAVING, pendingMessage = message,
+            notice = "", composerError = null, failedRequest = null, attemptedProposalId = proposal.id) }
         viewModelScope.launch {
             try {
-                repo.confirm(proposal)
+                val result = repo.confirm(proposal)
+                if (!sameRequest()) return@launch
                 if (proposal.action == "create") reminderCreated.tryEmit(Unit)
                 freshConversation()
+                mutable.update { it.copy(busy = false, composerProgress = null, pendingMessage = null,
+                    savedReceipt = if (proposal.action in listOf("create", "edit"))
+                        SavedReminderReceipt(result.reminderId, proposal.review?.title ?: "Reminder", result.committedAt) else null) }
                 notice(if (proposal.action == "delete") "Reminder deleted" else "Reminder saved")
                 completionHaptics.tryEmit(Unit)
-            } catch (error: Exception) { notice(error.message ?: "Could not save") }
-            finally { mutable.update { it.copy(busy = false, composerProgress = null, pendingMessage = null) } }
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { if (sameRequest()) {
+                val failure = composerFailure(error)
+                mutable.update { it.copy(composerError = failure.message, reviewNeedsUpdate = failure.needsReview) }
+            } }
+            finally { if (sameRequest()) mutable.update { it.copy(busy = false, composerProgress = null, pendingMessage = null) } }
         }
     }
+
+    fun retryFailedRequest() { mutable.value.failedRequest?.let { send(it) } }
+    fun clearFailedRequest() { if (!mutable.value.busy) mutable.update { it.copy(failedRequest = null, composerError = null) } }
+    fun viewSavedReminder() {
+        val id = mutable.value.savedReceipt?.reminderId ?: return
+        mutable.update { it.copy(tab = "Upcoming", viewReminderId = id) }
+        refresh()
+    }
+    fun clearViewReminderTarget() { mutable.update { it.copy(viewReminderId = null) } }
 
     fun cancelProposal() {
         startFreshConversation()
@@ -415,11 +481,13 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun freshConversation() {
         val uid = mutable.value.uid ?: return
+        composerRequest++
         val fresh = repo.newConversationId()
         prefs.edit().putString("conversation:$uid", fresh).apply()
         val opener = openers.next()
         mutable.update { it.copy(conversationId = fresh, conversationOpener = opener, turns = emptyList(), proposal = null, speak = null,
-            recipientChoices = emptyList(), matchName = "", originalText = "", notice = "") }
+            recipientChoices = emptyList(), matchName = "", originalText = "", notice = "", failedRequest = null,
+            composerError = null, reviewNeedsUpdate = false, attemptedProposalId = null, savedReceipt = null) }
     }
 
     fun act(reminder: Reminder, action: String) {
@@ -431,7 +499,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         val occurrence = reminder.occurrenceId ?: return
         val local = store.alertIds(uid, occurrence).any { store.isLocalAlert(uid, it) }
         repo.queueAction(uid, reminder.id, occurrence, action, local)
-        mutable.update { it.copy(reminders = store.reminders(uid)) }
+        refreshLocal()
         notice(if (action == "done") "Marked done" else "Reminding you later")
         if (action == "done") completionHaptics.tryEmit(Unit)
     }
@@ -490,47 +558,90 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun delete(reminder: Reminder) {
+        val uid = mutable.value.uid ?: return
+        if (mutable.value.busy) return
         mutable.update { it.copy(busy = true) }
         viewModelScope.launch {
-            try { repo.deleteReminder(reminder); notice("Reminder deleted"); completionHaptics.tryEmit(Unit) }
-            catch (error: Exception) { notice(error.message ?: "Could not delete") }
-            finally { mutable.update { it.copy(busy = false) } }
+            try { repo.deleteReminder(reminder); if (mutable.value.uid == uid) { notice("Reminder deleted"); completionHaptics.tryEmit(Unit) } }
+            catch (error: CancellationException) { throw error }
+            catch (error: Exception) { if (mutable.value.uid == uid) notice(error.message ?: "Could not delete") }
+            finally { if (mutable.value.uid == uid) mutable.update { it.copy(busy = false) } }
         }
     }
 
     fun openHistory(reminderId: String) {
         val uid = mutable.value.uid ?: return
-        mutable.update { it.copy(detailReminderId = reminderId, sessions = emptyList(), savedTurns = emptyList()) }
-        viewModelScope.launch {
-            runCatching { repo.conversations(uid, reminderId) }.onSuccess { sessions ->
-                mutable.update { it.copy(sessions = sessions) }
-                sessions.firstOrNull()?.let { selectSession(it.first) }
-            }.onFailure { notice(it.message ?: "Could not load conversations") }
+        historyJob?.cancel()
+        val request = ++historyRequest
+        fun current() = requestMatches(request, historyRequest, uid, mutable.value.uid, reminderId, mutable.value.detailReminderId)
+        mutable.update { it.copy(detailReminderId = reminderId, selectedSession = null, sessions = emptyList(), savedTurns = emptyList(),
+            historyLoading = true, historyError = null) }
+        historyJob = viewModelScope.launch {
+            try {
+                val sessions = repo.conversations(uid, reminderId)
+                if (!current()) return@launch
+                mutable.update { it.copy(sessions = sessions, historyLoading = false) }
+                sessions.firstOrNull()?.let { session ->
+                    mutable.update { it.copy(selectedSession = session.first, historyLoading = true) }
+                    val turns = repo.turns(uid, session.first)
+                    if (current()) mutable.update { it.copy(savedTurns = turns) }
+                }
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { if (current()) mutable.update { it.copy(historyError = error.message ?: "Could not load conversations") } }
+            finally { if (current()) mutable.update { it.copy(historyLoading = false) } }
         }
     }
 
     fun selectSession(id: String) {
         val uid = mutable.value.uid ?: return
-        mutable.update { it.copy(selectedSession = id, savedTurns = emptyList()) }
-        viewModelScope.launch { runCatching { repo.turns(uid, id) }
-            .onSuccess { turns -> mutable.update { it.copy(savedTurns = turns) } }
-            .onFailure { notice(it.message ?: "Could not load conversation") } }
+        val reminderId = mutable.value.detailReminderId ?: return
+        if (mutable.value.sessions.none { it.first == id }) return
+        historyJob?.cancel()
+        val request = ++historyRequest
+        fun current() = requestMatches(request, historyRequest, uid, mutable.value.uid, reminderId, mutable.value.detailReminderId) && mutable.value.selectedSession == id
+        mutable.update { it.copy(selectedSession = id, savedTurns = emptyList(), historyLoading = true, historyError = null) }
+        historyJob = viewModelScope.launch {
+            try {
+                val turns = repo.turns(uid, id)
+                if (current()) mutable.update { it.copy(savedTurns = turns) }
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { if (current()) mutable.update { it.copy(historyError = error.message ?: "Could not load conversation") } }
+            finally { if (current()) mutable.update { it.copy(historyLoading = false) } }
+        }
     }
 
-    fun closeHistory() { mutable.update { it.copy(detailReminderId = null, selectedSession = null) } }
+    fun closeHistory() {
+        historyRequest++
+        historyJob?.cancel()
+        mutable.update { it.copy(detailReminderId = null, selectedSession = null, historyLoading = false, historyError = null) }
+    }
+
+    fun retryHistory() {
+        val current = mutable.value
+        current.selectedSession?.let { selectSession(it) }
+            ?: current.detailReminderId?.let { openHistory(it) }
+    }
 
     fun deleteSession() {
+        val uid = mutable.value.uid ?: return
         val id = mutable.value.selectedSession ?: return
         val reminderId = mutable.value.detailReminderId ?: return
-        viewModelScope.launch { runCatching { repo.deleteConversation(id) }
-            .onSuccess { openHistory(reminderId); notice("Conversation deleted") }
-            .onFailure { notice(it.message ?: "Could not delete conversation") } }
+        val request = historyRequest
+        viewModelScope.launch {
+            try {
+                repo.deleteConversation(id)
+                if (mutable.value.uid == uid && historyRequest == request && mutable.value.detailReminderId == reminderId) {
+                    openHistory(reminderId); notice("Conversation deleted")
+                }
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { if (mutable.value.uid == uid && historyRequest == request) notice(error.message ?: "Could not delete conversation") }
+        }
     }
 
     fun testPush() {
         viewModelScope.launch { runCatching { repo.registerPush(true) }
             .onSuccess { mutable.value.uid?.let { AlertScheduler(getApplication()).reschedule(it) }
-                notice("Test notification sent") }
+                notice("Test sent") }
             .onFailure { notice(it.message ?: "Could not enable notifications") } }
     }
 

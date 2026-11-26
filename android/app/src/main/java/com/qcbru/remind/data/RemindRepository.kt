@@ -87,10 +87,12 @@ class RemindRepository(private val context: Context) {
         call("proposeAction", mapOf("text" to text, "conversationId" to conversationId,
             "timeZone" to zone, "pendingProposalId" to pendingId))
 
-    suspend fun confirm(proposal: Proposal) {
-        if (proposal.action == "delete") call("deleteReminder", mapOf("reminderId" to proposal.targetId,
+    suspend fun confirm(proposal: Proposal): ConfirmationResult {
+        val result = if (proposal.action == "delete") call("deleteReminder", mapOf("reminderId" to proposal.targetId,
             "expectedVersion" to proposal.baseVersion, "proposalId" to proposal.id))
         else call("confirmProposal", mapOf("proposalId" to proposal.id, "priority" to proposal.priority))
+        return ConfirmationResult(result["reminderId"] as? String ?: proposal.targetId, proposal.action,
+            (result["at"] as? Number)?.toLong())
     }
 
     suspend fun deleteReminder(reminder: Reminder) {

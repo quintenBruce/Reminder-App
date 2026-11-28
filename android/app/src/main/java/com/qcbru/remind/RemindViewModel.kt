@@ -34,6 +34,8 @@ enum class ComposerProgress(val label: String) {
 data class SavedReminderReceipt(val reminderId: String?, val title: String, val committedAt: Long? = null)
 
 data class RemindUiState(
+    val permissionFlow: PermissionFlow? = null,
+    val accessIssues: List<AlertCapability> = emptyList(),
     val failedRequest: String? = null,
     val composerError: String? = null,
     val attemptedProposalId: String? = null,
@@ -131,6 +133,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         prefs.edit().putString("conversation:$uid", fresh).apply()
         val opener = openers.next()
         mutable.update { it.copy(uid = uid, email = email, conversationId = fresh, conversationOpener = opener, turns = emptyList(),
+            permissionFlow = null, accessIssues = emptyList(),
             pendingMessage = null, composerProgress = null, busy = false, failedRequest = null,
             composerError = null, attemptedProposalId = null, savedReceipt = null, viewReminderId = null,
             detailReminderId = null, selectedSession = null, sessions = emptyList(), savedTurns = emptyList(), historyLoading = false, historyError = null,
@@ -141,7 +144,10 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         loadProfile()
         resolvePendingSnooze()
         prefs.edit().remove("sync_notice").apply()
-        repo.observe(uid, { reminders -> if (mutable.value.uid == uid) mutable.update { it.copy(reminders = reminders) } },
+        repo.observe(uid, { reminders -> if (mutable.value.uid == uid) {
+            mutable.update { it.copy(reminders = reminders) }
+            refreshAccess()
+        } },
             { events -> if (mutable.value.uid == uid) mutable.update { it.copy(events = events) } }, { error -> if (mutable.value.uid == uid) notice(error) })
         viewModelScope.launch {
             runCatching { repo.initialize() }.onFailure { notice(it.message ?: "Could not initialize history") }
@@ -293,8 +299,86 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     fun leave(reminder: Reminder) = accountTask {
         repo.call("leaveSharedReminder", mapOf("reminderId" to reminder.id)); notice("You left the reminder")
     }
-    fun priorityOverride(reminder: Reminder, priority: Boolean?) = accountTask {
-        repo.call("setPriorityOverride", mapOf("reminderId" to reminder.id, "priority" to priority)); notice("Your alert preference was saved")
+    fun priorityOverride(reminder: Reminder, priority: Boolean?) {
+        val uid = mutable.value.uid ?: return
+        if (mutable.value.busy || mutable.value.permissionFlow != null) return
+        // Null restores the shared default, which may itself require priority access.
+        val effectivePriority = priority ?: reminder.sharedPriority
+        requestAccess(PermissionOperation(PermissionOperationKind.PRIORITY, uid, effectivePriority,
+            reminderId = reminder.id, version = reminder.version, override = priority))
+    }
+
+    private fun operationCurrent(operation: PermissionOperation): Boolean {
+        return operation.isCurrent(mutable.value)
+    }
+
+    private fun requestAccess(operation: PermissionOperation) {
+        if (!operationCurrent(operation)) { mutable.update { it.copy(permissionFlow = null) }; return }
+        val missing = if (operation.kind == PermissionOperationKind.PRIORITY && !operation.priority) emptyList()
+            else AlertAccess.missing(getApplication(), operation.priority)
+        if (missing.isNotEmpty()) {
+            mutable.update { it.copy(permissionFlow = PermissionFlow(operation, missing.first()),
+                busy = false, composerProgress = null, pendingMessage = null) }
+            return
+        }
+        // Consume before dispatch so repeated callbacks cannot execute this operation twice.
+        mutable.update { it.copy(permissionFlow = null) }
+        when (operation.kind) {
+            PermissionOperationKind.CONFIRM -> confirm()
+            PermissionOperationKind.PRIORITY -> accountTask {
+                if (!operationCurrent(operation)) return@accountTask
+                repo.call("setPriorityOverride", mapOf("reminderId" to operation.reminderId, "priority" to operation.override))
+                if (mutable.value.uid == operation.uid) notice("Your alert preference was saved")
+            }
+            PermissionOperationKind.TEST -> sendTestPush()
+            PermissionOperationKind.REPAIR -> {
+                AlertScheduler(getApplication()).reschedule(operation.uid)
+                refreshAccess()
+                if (mutable.value.accessIssues.isEmpty()) notice("Alert access restored") else repairAccess()
+            }
+        }
+    }
+
+    fun permissionLaunching(): PermissionFlow? {
+        val flow = mutable.value.permissionFlow ?: return null
+        if (!operationCurrent(flow.operation)) { mutable.update { it.copy(permissionFlow = null) }; return null }
+        if (flow.launched) return null
+        mutable.update { it.copy(permissionFlow = flow.copy(launched = true)) }
+        return flow
+    }
+
+    fun permissionReturned() {
+        val flow = mutable.value.permissionFlow ?: return
+        val missing = AlertAccess.missing(getApplication(), flow.operation.priority)
+        when (flow.returned(mutable.value, missing)) {
+            PermissionReturn.IGNORE -> return
+            PermissionReturn.CANCEL -> { mutable.update { it.copy(permissionFlow = null) }; return }
+            PermissionReturn.DENIED -> mutable.update { it.copy(permissionFlow = flow.copy(launched = false, denied = true)) }
+            PermissionReturn.CONTINUE -> requestAccess(flow.operation)
+        }
+        refreshAccess()
+        mutable.value.uid?.let { AlertScheduler(getApplication()).reschedule(it) }
+    }
+
+    fun cancelPermission() {
+        val flow = mutable.value.permissionFlow ?: return
+        mutable.update { it.copy(permissionFlow = null) }
+        notice(if (flow.operation.kind == PermissionOperationKind.REPAIR) "Alert access is still missing"
+            else "Not saved: ${flow.capability.title.lowercase()} to continue.")
+    }
+
+    fun repairAccess() {
+        val state = mutable.value
+        val uid = state.uid ?: return
+        if (state.busy || state.permissionFlow != null) return
+        val affected = state.reminders.filter { it.active }.sortedByDescending { it.priority }
+            .firstOrNull { AlertAccess.missing(getApplication(), it.priority).isNotEmpty() }
+        requestAccess(PermissionOperation(PermissionOperationKind.REPAIR, uid, affected?.priority ?: false))
+    }
+
+    private fun refreshAccess() {
+        val issues = AlertAccess.reconcile(getApplication())
+        mutable.update { it.copy(accessIssues = issues) }
     }
 
     fun notificationsAllowed(): Boolean = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(
@@ -306,9 +390,12 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
             pendingSyncIds = store.pending(uid).map { action -> action.reminderId }.toSet(),
             notice = syncNotice.ifBlank { it.notice }) }
         if (syncNotice.isNotBlank()) prefs.edit().remove("sync_notice").apply()
+        refreshAccess()
     } }
     fun onResume() {
         foreground = true
+        refreshAccess()
+        mutable.value.uid?.let { AlertScheduler(getApplication()).reschedule(it) }
         mutable.update { it.copy(timeZoneRevision = it.timeZoneRevision + 1) }
         com.qcbru.remind.widget.ReminderWidgetProvider.update(getApplication())
         if (!mutable.value.profileLoaded && profileJob?.isActive != true) loadProfile()
@@ -357,6 +444,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         val current = mutable.value
         val uid = current.uid ?: return
         val message = text.trim()
+        if (current.permissionFlow != null) return
         if (message.isEmpty() || (current.busy && !(spoken && current.composerProgress == ComposerProgress.TRANSCRIBING))) return
         if (current.proposal != null && message.matches(Regex("(?i)yes|confirm|do it|okay|ok"))) {
             confirm(message); return
@@ -427,6 +515,13 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         if (current.busy && !(message != null && current.composerProgress == ComposerProgress.TRANSCRIBING)) return
         val proposal = current.proposal ?: return
         if (current.failedRequest != null) return
+        if (current.permissionFlow != null) return
+        val requiredPriority = effectiveProposalPriority(proposal, current.reminders)
+        if (proposal.action in listOf("create", "edit", "snooze") && AlertAccess.missing(getApplication(), requiredPriority).isNotEmpty()) {
+            requestAccess(PermissionOperation(PermissionOperationKind.CONFIRM, uid, requiredPriority,
+                proposalId = proposal.id, conversationId = current.conversationId, proposalPriority = proposal.priority))
+            return
+        }
         val request = ++composerRequest
         fun sameRequest() = requestMatches(request, composerRequest, uid, mutable.value.uid, current.conversationId, mutable.value.conversationId)
         mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.SAVING, pendingMessage = message,
@@ -632,6 +727,12 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun testPush() {
+        val uid = mutable.value.uid ?: return
+        if (mutable.value.busy || mutable.value.permissionFlow != null) return
+        requestAccess(PermissionOperation(PermissionOperationKind.TEST, uid, false))
+    }
+
+    private fun sendTestPush() {
         viewModelScope.launch { runCatching { repo.registerPush(true) }
             .onSuccess { mutable.value.uid?.let { AlertScheduler(getApplication()).reschedule(it) }
                 notice("Test sent") }

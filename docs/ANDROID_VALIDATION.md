@@ -1,5 +1,14 @@
 # Android migration validation
 
+## Contextual alert access — 2026-11-28
+
+- Save and spoken confirmation now check notification/channel access first; priority also checks exact alarms and fullscreen access. Enabling a personal priority override uses the same flow, including restoring a shared priority default.
+- Denial leaves the operation unsaved. Granting access continues the same account/proposal/version-bound operation once; repeated callbacks are ignored. Pending flows live only in the ViewModel and are not restored after process death.
+- Settings has Test notification and Notification settings actions without permission-status rows. Runtime loss produces one deduplicated repair notification, with an in-app recovery action when notifications are blocked. Normal delivery/Done/Snooze remain available where permitted.
+- JVM tests: 42 passed, including permission ordering, denial/cancellation, stale operation identity, shared priority persistence and effective per-phone overrides, channel fallback, older Android, and warning deduplication/deep-link identity.
+- Debug app and instrumentation APK builds passed; both installed on the connected Samsung SM-S938U. Device UI execution is pending an unlocked screen.
+- No backend deployment, new manifest permission, or database migration. Revoking exact-alarm access can cancel Android's scheduled alarms; recovery runs when the app next executes, rather than promising immediate background detection.
+
 ## Reminder review and recovery — 2026-11-25
 
 - Replaced the colored confirmation block with a neutral inline review and persistent submission controls, explicit discard confirmation, correction locking, and saved receipts.

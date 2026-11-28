@@ -22,6 +22,7 @@ data class Reminder(
     val participantNames: List<String> = emptyList(),
     val priority: Boolean = false,
     val priorityOverride: Boolean? = null,
+    val sharedPriority: Boolean = priority,
 ) {
     val active get() = status == "active" && nextDueAt != null
     val currentAlert get() = lastScheduledAt != null && lastSentAt != null &&
@@ -29,6 +30,7 @@ data class Reminder(
     val occurrenceId get() = lastScheduledAt?.let { "${id}_$it" }
 
     fun asJson(): JSONObject = JSONObject().apply {
+        put("sharedPriority", sharedPriority)
         put("sharedId", sharedId); put("sharedVersion", sharedVersion); put("participantNames", org.json.JSONArray(participantNames)); put("priority", priority); put("priorityOverride", priorityOverride)
         put("id", id); put("title", title); put("notes", notes); put("rule", rule)
         put("status", status); put("nextDueAt", nextDueAt); put("currentScheduledAt", currentScheduledAt)
@@ -55,6 +57,7 @@ data class Reminder(
             participantNames = json.optJSONArray("participantNames")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             priority = json.optBoolean("priority"),
             priorityOverride = if (json.isNull("priorityOverride")) null else json.getBoolean("priorityOverride"),
+            sharedPriority = json.optBoolean("sharedPriority", json.optBoolean("priority")),
         )
     }
 }

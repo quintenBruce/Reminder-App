@@ -79,6 +79,10 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "remind.db", null
         "SELECT 1 FROM alerts WHERE uid=? AND alert_id=?", arrayOf(uid, alertId)
     ).use { it.moveToFirst() }
 
+    fun releaseAlert(uid: String, alertId: String) {
+        writableDatabase.delete("alerts", "uid=? AND alert_id=?", arrayOf(uid, alertId))
+    }
+
     fun isLocalAlert(uid: String, alertId: String): Boolean = readableDatabase.rawQuery(
         "SELECT source FROM alerts WHERE uid=? AND alert_id=?", arrayOf(uid, alertId)
     ).use { it.moveToFirst() && it.getString(0) == "local" }

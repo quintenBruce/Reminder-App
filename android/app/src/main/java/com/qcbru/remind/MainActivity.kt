@@ -147,9 +147,6 @@ class MainActivity : ComponentActivity() {
     private var recording by mutableStateOf(false)
     private var recordingReady by mutableStateOf(false)
     private var recordingLimit: Job? = null
-    private var exactAlarmGuide by mutableStateOf(false)
-    private var guideAfterNotification = false
-    private var testAfterNotification = false
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -164,15 +161,11 @@ class MainActivity : ComponentActivity() {
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startRecording() else model.notice("Microphone permission is needed for voice requests")
     }
-    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            if (testAfterNotification) model.testPush()
-            PushSync.enqueue(this)
-        }
-        else model.notice("Enable notifications in Android settings to receive alerts")
-        testAfterNotification = false
-        if (guideAfterNotification) showExactAlarmGuide()
-        guideAfterNotification = false
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.permissionReturned()
+    }
+    private val accessSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        model.permissionReturned()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -197,7 +190,6 @@ class MainActivity : ComponentActivity() {
                         window.decorView.performHapticFeedback(HapticFeedbackConstantsCompat.CONFIRM)
                     }
                 }
-                LaunchedEffect(model) { model.reminderCreated.collect { guideReminderPermissions() } }
                 RemindScreen(state, model, onSignIn = ::signIn,
                     onMic = {
                         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -205,23 +197,14 @@ class MainActivity : ComponentActivity() {
                         else micPermission.launch(Manifest.permission.RECORD_AUDIO)
                     },
                     onConfirm = model::confirm,
-                    onNotifications = {
-                        if (Build.VERSION.SDK_INT >= 33 && !model.notificationsAllowed()) {
-                            testAfterNotification = true
-                            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        } else model.testPush()
-                    },
-                    onExactAlarms = ::requestExactAlarms,
+                    onNotifications = model::testPush,
+                    onNotificationSettings = ::openNotificationSettings,
                     onHaptic = { window.decorView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) })
                 if (recording || recordingReady) VoiceSheet(recordingReady, voice::amplitude,
                     onSend = ::stopRecording, onCancel = ::cancelRecording)
-                if (exactAlarmGuide) AlertDialog(
-                    onDismissRequest = { exactAlarmGuide = false },
-                    title = { Text("Allow exact alarms?") },
-                    text = { Text("This helps reminders ring on time, including when you’re offline. Without it, local alerts may be delayed.") },
-                    confirmButton = { TextButton(onClick = { exactAlarmGuide = false; requestExactAlarms() }) { Text("Open settings") } },
-                    dismissButton = { TextButton(onClick = { exactAlarmGuide = false }) { Text("Not now") } },
-                )
+                state.permissionFlow?.takeUnless { it.launched }?.let { flow ->
+                    AlertPermissionDialog(flow, ::requestAlertAccess, model::cancelPermission)
+                }
             }
         }
         if (savedInstanceState == null) handleReminderIntent(intent)
@@ -241,6 +224,13 @@ class MainActivity : ComponentActivity() {
         }
         val uid = intent.getStringExtra("uid")
         if (uid != null && uid != RemindRepository(this).cachedUid()) return
+        if (intent.action == AlertAccess.REPAIR_ACTION && uid != null) {
+            lifecycleScope.launch {
+                model.state.first { it.uid != null }
+                if (model.state.value.uid == uid) model.repairAccess()
+            }
+            return
+        }
         val reminderId = intent.getStringExtra("reminderId") ?: return
         if (intent.data?.scheme == "remind" && intent.data?.host == "later") {
             val occurrenceId = intent.getStringExtra("occurrenceId") ?: return
@@ -298,28 +288,37 @@ class MainActivity : ComponentActivity() {
         voice.cancel()
     }
 
-    private fun guideReminderPermissions() {
-        val prefs = getSharedPreferences("remind_permission_guidance", MODE_PRIVATE)
-        if (Build.VERSION.SDK_INT >= 33 && !model.notificationsAllowed() && !prefs.getBoolean("notifications", false)) {
-            prefs.edit().putBoolean("notifications", true).apply()
-            guideAfterNotification = true
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else showExactAlarmGuide()
+    private fun openNotificationSettings() {
+        launchAccessSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
     }
 
-    private fun showExactAlarmGuide() {
-        if (Build.VERSION.SDK_INT < 31 || getSystemService(AlarmManager::class.java).canScheduleExactAlarms()) return
-        val prefs = getSharedPreferences("remind_permission_guidance", MODE_PRIVATE)
-        if (prefs.getBoolean("exact_alarm", false)) return
-        prefs.edit().putBoolean("exact_alarm", true).apply()
-        exactAlarmGuide = true
+    private fun launchAccessSettings(intent: Intent) {
+        try { accessSettings.launch(intent) }
+        catch (_: android.content.ActivityNotFoundException) {
+            try { accessSettings.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+            catch (_: android.content.ActivityNotFoundException) { model.permissionReturned(); model.notice("Open Android settings to grant alert access") }
+        }
     }
 
-    private fun requestExactAlarms() {
-        if (Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager::class.java).canScheduleExactAlarms())
-            startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                Uri.parse("package:$packageName")))
-        else model.notice("Exact alarms are enabled")
+    private fun requestAlertAccess() {
+        val flow = model.permissionLaunching() ?: return
+        when (flow.capability) {
+            AlertCapability.NOTIFICATIONS -> {
+                val prefs = getSharedPreferences("alert_access", MODE_PRIVATE)
+                val canRequest = Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this,
+                    Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                    (!prefs.getBoolean("notification_requested", false) || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))
+                if (canRequest) {
+                    prefs.edit().putBoolean("notification_requested", true).apply()
+                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else openNotificationSettings()
+            }
+            AlertCapability.CHANNEL -> launchAccessSettings(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, AlertAccess.channelId(flow.operation.priority)))
+            AlertCapability.EXACT_ALARMS -> launchAccessSettings(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+            AlertCapability.FULLSCREEN -> launchAccessSettings(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
+        }
     }
     override fun onStart() {
         super.onStart()
@@ -342,7 +341,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
     onSignIn: () -> Unit, onMic: () -> Unit, onConfirm: () -> Unit, onNotifications: () -> Unit,
-    onExactAlarms: () -> Unit, onHaptic: () -> Unit) {
+    onNotificationSettings: () -> Unit, onHaptic: () -> Unit) {
     val snackbar = remember { SnackbarHostState() }
     val keyboard = LocalSoftwareKeyboardController.current
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -374,11 +373,17 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
     var deleteSession by remember { mutableStateOf(false) }
     LaunchedEffect(state.notice) { if (state.notice.isNotBlank()) { snackbar.showSnackbar(state.notice); model.clearNotice() } }
     Scaffold(containerColor = MaterialTheme.colorScheme.background,
-        topBar = { if (state.uid != null) TopAppBar(
+        topBar = { if (state.uid != null) Column { TopAppBar(
             title = { Text("remind", style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.primary) },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
-        ) },
+        )
+            if (state.accessIssues.isNotEmpty() && state.tab != "Settings" && state.permissionFlow == null) {
+                TextButton(enabled = !state.busy, onClick = model::repairAccess, modifier = Modifier.fillMaxWidth()) {
+                    Text("Some alerts need permission · Fix now")
+                }
+            }
+        } },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (state.uid != null && state.profileReady && !imeVisible) NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
             listOf("Ask", "Upcoming", "History", "Friends", "Settings").forEach { tab ->
@@ -597,7 +602,7 @@ private fun RemindScreen(state: RemindUiState, model: RemindViewModel,
             "Friends" -> FriendsScreen(state, model, Modifier.fillMaxSize().padding(padding))
             else -> SettingsScreen(state, Modifier.fillMaxSize().padding(padding).padding(16.dp),
                 onTheme = model::setTheme, onSpoken = model::setSpokenReplies,
-                onNotifications = onNotifications, onExactAlarms = onExactAlarms,
+                onNotifications = onNotifications, onNotificationSettings = onNotificationSettings,
                 onSignOut = model::signOut)
         }
     }
@@ -750,7 +755,7 @@ internal fun ReminderCard(reminder: Reminder, onEdit: () -> Unit, onHistory: () 
             if (reminder.sharedId != null) Text("Shared · ${reminder.participantNames.joinToString()}", style = MaterialTheme.typography.bodySmall)
             if (waitingToSync) Text("Waiting to sync", style = MaterialTheme.typography.labelMedium)
             recurrenceScheduleLabel(reminder.rule)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            if (reminder.priority) { Text("Priority alarm", style = MaterialTheme.typography.labelMedium); PriorityAccessButton() }
+            if (reminder.priority) Text("Priority alarm", style = MaterialTheme.typography.labelMedium)
             if (reminder.notes.isNotBlank()) Text(reminder.notes,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -800,13 +805,8 @@ internal fun ReminderCard(reminder: Reminder, onEdit: () -> Unit, onHistory: () 
 
 @Composable
 private fun SettingsScreen(state: RemindUiState, modifier: Modifier, onTheme: (String) -> Unit,
-    onSpoken: (Boolean) -> Unit, onNotifications: () -> Unit, onExactAlarms: () -> Unit,
+    onSpoken: (Boolean) -> Unit, onNotifications: () -> Unit, onNotificationSettings: () -> Unit,
     onSignOut: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val notificationManager = context.getSystemService(android.app.NotificationManager::class.java)
-    val notificationsEnabled = notificationManager.areNotificationsEnabled()
-    val exactAlarmsEnabled = Build.VERSION.SDK_INT < 31 || context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
-    val fullscreenEnabled = Build.VERSION.SDK_INT < 34 || notificationManager.canUseFullScreenIntent()
     Column(modifier.verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(18.dp)) {
         ScreenHeading("Settings", "Make Remind work the way you like.")
@@ -831,9 +831,6 @@ private fun SettingsScreen(state: RemindUiState, modifier: Modifier, onTheme: (S
                 HorizontalDivider(Modifier.padding(horizontal = 18.dp))
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Notifications", style = MaterialTheme.typography.titleMedium)
-                    Text("Notifications · ${if (notificationsEnabled) "Allowed" else "Off"}")
-                    Text("Exact alarms · ${if (exactAlarmsEnabled) "Allowed" else "Off — local alerts may be delayed"}")
-                    Text("Fullscreen alarms · ${if (fullscreenEnabled) "Allowed" else "Off — uses a normal notification"}")
                     Text("Test delivery and allow accurate local alerts.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -841,14 +838,13 @@ private fun SettingsScreen(state: RemindUiState, modifier: Modifier, onTheme: (S
                         Icon(Icons.Default.NotificationsActive, contentDescription = null,
                             Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Enable & test notifications")
+                        Text("Test notification")
                     }
-                    OutlinedButton(onClick = onExactAlarms, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onNotificationSettings, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.Schedule, contentDescription = null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Alarms & reminders access")
+                        Text("Notification settings")
                     }
-                    PriorityAccessButton()
                 }
             }
         }

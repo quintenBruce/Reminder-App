@@ -69,7 +69,6 @@ internal fun ReminderReview(proposal: Proposal, busy: Boolean, onPriority: (Bool
                 }
                 if (proposal.priority) {
                     if (!review?.recipients.isNullOrEmpty()) Text("Shared default; each person can override it.", style = MaterialTheme.typography.bodySmall)
-                    PriorityAccessButton()
                 }
             }
         }

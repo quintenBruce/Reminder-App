@@ -30,6 +30,18 @@ class LocalStoreTest {
     private fun reminder(id: String) = Reminder(id, id, "", JSONObject("""{"kind":"once","at":"2026-11-03T20:00:00Z"}"""),
         "active", 1L, null, null, null, null, null, 1L, 0L)
 
+    @Test fun monthlyRangesSurviveOfflineReload() {
+        val rule = JSONObject("""{"kind":"monthly_ranges","timeZone":"UTC","startAt":"2026-01-01T00:00:00Z",
+            "hour":9,"minute":0,"ranges":[{"startDay":1,"endDay":10,"everyDays":2},{"startDay":10,"endDay":22,"everyDays":1}]}""")
+        store.replaceReminders("alice", listOf(reminder("ranges").copy(rule = rule)))
+        store.close()
+        store = LocalStore(RuntimeEnvironment.getApplication())
+        val loaded = checkNotNull(store.reminder("alice", "ranges"))
+        val after = java.time.Instant.parse("2026-01-09T08:00:00Z").toEpochMilli()
+        val dates = com.qcbru.remind.data.Schedule.preview(loaded.rule, after, 3)
+        assertEquals(listOf("09", "10", "11").map { java.time.Instant.parse("2026-01-${it}T09:00:00Z").toEpochMilli() }, dates)
+    }
+
     @Test fun mirrorsAccountsSeparately() {
         store.replaceReminders("alice", listOf(reminder("a"), reminder("b")))
         store.replaceReminders("bob", listOf(reminder("b")))

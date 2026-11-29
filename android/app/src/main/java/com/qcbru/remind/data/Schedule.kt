@@ -52,6 +52,15 @@ object Schedule {
         val days = rule.optJSONArray("daysOfWeek")
         val selected = days?.let { array -> (0 until array.length()).any { array.getInt(it) == weekday } } ?: false
         return when (kind) {
+            "monthly_ranges" -> {
+                val ranges = rule.getJSONArray("ranges")
+                (0 until ranges.length()).any { index ->
+                    val range = ranges.getJSONObject(index)
+                    val start = range.getInt("startDay")
+                    date.dayOfMonth in start..range.getInt("endDay") &&
+                        (date.dayOfMonth - start).toLong() % range.getLong("everyDays") == 0L
+                }
+            }
             "daily" -> true
             "weekly" -> selected
             "monthly" -> date.dayOfMonth == minOf(rule.getInt("dayOfMonth"), date.lengthOfMonth())

@@ -16,6 +16,18 @@ class ScheduleTest {
     private fun dates(json: String, after: String, count: Int = 3) =
         Schedule.preview(rule(json), ms(after), count).map { Instant.ofEpochMilli(it).toString() }
 
+    @Test fun monthlyRangesMatchSharedFixtures() {
+        val json = checkNotNull(javaClass.getResourceAsStream("/monthly-ranges.json"))
+            .bufferedReader().use { it.readText() }
+        val cases = org.json.JSONArray(json)
+        for (index in 0 until cases.length()) {
+            val case = cases.getJSONObject(index)
+            val expected = case.getJSONArray("expected")
+            assertEquals(case.getString("name"), (0 until expected.length()).map { expected.getString(it) },
+                dates(case.getJSONObject("rule").toString(), case.getString("after"), case.getInt("count")))
+        }
+    }
+
     @Test fun monthlyRangeIncludesEndpointsAndFiltersWeekdays() {
         val range = """{"kind":"monthly_range","startAt":"2026-11-01T00:00:00Z","timeZone":"UTC",
             "hour":9,"minute":0,"startDayOfMonth":10,"endDayOfMonth":22"""

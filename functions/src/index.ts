@@ -1,4 +1,5 @@
 import { buildProposalReview } from './proposalReview';
+import { checkedRule, textValue, type ScheduleDecision } from './scheduleDecision';
 import { preferredTimes } from './timePreferences';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -16,7 +17,7 @@ import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { defineSecret } from 'firebase-functions/params';
 import { info, warn } from 'firebase-functions/logger';
 import OpenAI, { toFile } from 'openai';
-import { nextOccurrence, previewOccurrences, validateNudge, validateRule, type ReminderRecord, type ScheduleRule } from '../../shared/src/schedule';
+import { nextOccurrence, previewOccurrences, validateNudge, type ReminderRecord, type ScheduleRule } from '../../shared/src/schedule';
 import { afterDelivery, applyReminderAction, canPersistDelivery, hasCurrentAlert } from '../../shared/src/reminderState';
 import { deliveryDiagnostic } from './deliveryDiagnostics';
 import { errorFields, observe } from './observability';
@@ -32,13 +33,9 @@ const region = process.env.FUNCTIONS_REGION || 'us-south1';
 const model = process.env.OPENAI_MODEL || 'gpt-6.1-sol';
 
 type Action = 'create' | 'edit' | 'cancel' | 'delete' | 'done' | 'dismiss' | 'snooze' | 'list' | 'clarify';
-type ModelDecision = {
+type ModelDecision = ScheduleDecision & {
   recipientNames: string[]; action: Action; targetId: string | null; title: string | null; notes: string | null;
-  kind: ScheduleRule['kind'] | null; at: string | null; startAt: string | null;
-  everyMinutes: number | null; timeZone: string | null; hour: number | null;
-  minute: number | null; daysOfWeek: number[]; dayOfMonth: number | null;
-  weekOfMonth: number | null; startDayOfMonth: number | null; endDayOfMonth: number | null;
-  month: number | null; endAt: string | null; repeatUntilDoneMinutes: number | null;
+  repeatUntilDoneMinutes: number | null;
   snoozeMinutes: number | null; clearRepeatUntilDone: boolean; message: string;
 };
 export type Proposal = {
@@ -57,19 +54,23 @@ const decisionSchema = {
     recipientNames: { type: 'array', items: { type: 'string' } },
     action: { type: 'string', enum: ['create', 'edit', 'cancel', 'delete', 'done', 'snooze', 'list', 'clarify'] },
     targetId: { type: ['string', 'null'] }, title: { type: ['string', 'null'] }, notes: { type: ['string', 'null'] },
-    kind: { type: ['string', 'null'], enum: ['once', 'interval', 'daily', 'weekly', 'monthly', 'monthly_weekday', 'monthly_weekly', 'monthly_range', 'yearly', null] },
+    kind: { type: ['string', 'null'], enum: ['once', 'interval', 'daily', 'weekly', 'monthly', 'monthly_weekday', 'monthly_weekly', 'monthly_range', 'monthly_ranges', 'yearly', null] },
     at: { type: ['string', 'null'] }, startAt: { type: ['string', 'null'] },
     everyMinutes: { type: ['integer', 'null'] }, timeZone: { type: ['string', 'null'] },
     hour: { type: ['integer', 'null'] }, minute: { type: ['integer', 'null'] },
     daysOfWeek: { type: 'array', items: { type: 'integer' } }, dayOfMonth: { type: ['integer', 'null'] },
     weekOfMonth: { type: ['integer', 'null'] }, startDayOfMonth: { type: ['integer', 'null'] },
     endDayOfMonth: { type: ['integer', 'null'] },
+    ranges: { type: 'array', items: {
+      type: 'object', additionalProperties: false, required: ['startDay', 'endDay', 'everyDays'],
+      properties: { startDay: { type: 'integer' }, endDay: { type: 'integer' }, everyDays: { type: 'integer' } },
+    } },
     month: { type: ['integer', 'null'] }, endAt: { type: ['string', 'null'] },
     repeatUntilDoneMinutes: { type: ['integer', 'null'] }, snoozeMinutes: { type: ['integer', 'null'] },
     clearRepeatUntilDone: { type: 'boolean' }, message: { type: 'string' },
   },
   required: ['recipientNames', 'action', 'targetId', 'title', 'notes', 'kind', 'at', 'startAt', 'everyMinutes', 'timeZone',
-    'hour', 'minute', 'daysOfWeek', 'dayOfMonth', 'weekOfMonth', 'startDayOfMonth', 'endDayOfMonth', 'month', 'endAt', 'repeatUntilDoneMinutes', 'snoozeMinutes', 'clearRepeatUntilDone', 'message'],
+    'hour', 'minute', 'daysOfWeek', 'dayOfMonth', 'weekOfMonth', 'startDayOfMonth', 'endDayOfMonth', 'ranges', 'month', 'endAt', 'repeatUntilDoneMinutes', 'snoozeMinutes', 'clearRepeatUntilDone', 'message'],
 } as const;
 
 function root(uid: string) { return db.collection('users').doc(uid); }
@@ -94,45 +95,12 @@ async function claimDraftForDeletion(uid: string, conversationId: string): Promi
     return true;
   });
 }
-function textValue(value: unknown, max = 1000): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > max) {
-    throw new HttpsError('invalid-argument', 'Text is empty or too long.');
-  }
-  return value.trim();
-}
+
 function stringValue(value: unknown, max = 100): string {
   return typeof value === 'string' && value.length <= max ? value : '';
 }
 function record(data: FirebaseFirestore.DocumentData, id: string): ReminderRecord {
   return { ...data, id } as ReminderRecord;
-}
-function checkedRule(d: ModelDecision, current?: ReminderRecord, pending?: Proposal | null): ScheduleRule {
-  if (!d.kind) {
-    if (current) return current.rule;
-    if (pending?.rule) return pending.rule;
-    throw new HttpsError('invalid-argument', 'A schedule is required.');
-  }
-  let rule: ScheduleRule;
-  if (d.kind === 'once') {
-    rule = { kind: 'once', at: textValue(d.at, 50) };
-  } else if (d.kind === 'interval') {
-    rule = { kind: 'interval', startAt: textValue(d.startAt, 50), everyMinutes: d.everyMinutes ?? 0,
-      ...(d.endAt ? { endAt: d.endAt } : {}) };
-  } else {
-    rule = { kind: d.kind, startAt: textValue(d.startAt, 50), timeZone: textValue(d.timeZone, 80),
-      hour: d.hour ?? -1, minute: d.minute ?? -1,
-      ...(['weekly', 'monthly_weekday', 'monthly_weekly', 'monthly_range'].includes(d.kind) ? { daysOfWeek: d.daysOfWeek } : {}),
-      ...(d.kind === 'monthly' || d.kind === 'yearly' ? { dayOfMonth: d.dayOfMonth ?? 0 } : {}),
-      ...(d.kind === 'monthly_weekday' ? { weekOfMonth: d.weekOfMonth ?? 0 } : {}),
-      ...(d.kind === 'monthly_weekly' || d.kind === 'monthly_range' ? { startDayOfMonth: d.startDayOfMonth ?? 0 } : {}),
-      ...(d.kind === 'monthly_range' ? { endDayOfMonth: d.endDayOfMonth ?? 0 } : {}),
-      ...(d.kind === 'yearly' ? { month: d.month ?? 0 } : {}),
-      ...(d.endAt ? { endAt: d.endAt } : {}) };
-  }
-  try { validateRule(rule); } catch (error) {
-    throw new HttpsError('invalid-argument', error instanceof Error ? error.message : 'Invalid schedule.');
-  }
-  return rule;
 }
 
 function openai() { return new OpenAI({ apiKey: openAiKey.value() }); }
@@ -192,9 +160,9 @@ export const proposeAction = onCall({ region, secrets: [openAiKey], maxInstances
   const aiStartedAt = Date.now();
   const response = await openai().responses.create({
     model, store: false, reasoning: { effort: 'low' },
-    max_output_tokens: 2000,
+    max_output_tokens: 16384,
     text: { format: { type: 'json_schema', name: 'reminder_decision', strict: true, schema: decisionSchema } },
-    instructions: `You interpret reminder requests. Extract friend names into recipientNames when the user asks to share a NEW reminder. Copy names and @usernames verbatim from the request, even if misspelled, so the app can match them safely. For existing reminders preserve membership and return an empty recipientNames array. Never invent recipients. Friends: ${JSON.stringify(friends)}. Current instant: ${new Date().toISOString()}. Device IANA zone: ${zone}. Resolve references only to candidate IDs. Clarify unresolved ambiguity or missing timing. A named part of the day without an exact time is sufficient: use these preferred local times in the requested zone, or the device zone if unspecified: ${JSON.stringify(dayParts)}. An explicit clock time always wins. Preserve the requested day: if the suggested time already passed today, choose a reasonable later time within that same part of today if one remains; otherwise ask. Do not silently move an explicitly requested day. For create/edit return a complete schedule using an ISO offset instant in at/startAt. For a wall-clock recurrence choose an IANA timeZone and local hour/minute. Weekdays use 1=Monday through 7=Sunday. "Every 3rd Sunday of the month" uses kind=monthly_weekday, daysOfWeek=[7], weekOfMonth=3. For the last weekday of a month use weekOfMonth=-1; a fifth weekday occurs only in months that have one. "Starting the 10th of every month, every Friday" uses kind=monthly_weekly, daysOfWeek=[5], startDayOfMonth=10; the cutoff resets each month. For every month from the 10th through the 22nd, use kind=monthly_range, startDayOfMonth=10, endDayOfMonth=22 (inclusive), and daysOfWeek=[] for daily, or the requested weekday numbers (1 through 5 for weekdays). Use startAt for the earliest allowed occurrence, not for the repeating monthly bounds. A request like "every 5 minutes until done" is a one-time occurrence with repeatUntilDoneMinutes=5, not a perpetual interval rule. For an edit, provide the entire replacement schedule when changing timing; otherwise kind=null preserves it. Use clearRepeatUntilDone=true only if the user removes those nudges. If the user revises a pending creation, return action=create with full revised fields. Use delete for delete/remove/erase requests: it permanently erases the reminder and its related records after confirmation. Cancel only stops scheduling and retains history. Never offer dismiss. Keep responses short. Never invent a target ID.`,
+    instructions: `You interpret reminder requests. Extract friend names into recipientNames when the user asks to share a NEW reminder. Copy names and @usernames verbatim from the request, even if misspelled, so the app can match them safely. For existing reminders preserve membership and return an empty recipientNames array. Never invent recipients. Friends: ${JSON.stringify(friends)}. Current instant: ${new Date().toISOString()}. Device IANA zone: ${zone}. Resolve references only to candidate IDs. Clarify unresolved ambiguity or missing timing. A named part of the day without an exact time is sufficient: use these preferred local times in the requested zone, or the device zone if unspecified: ${JSON.stringify(dayParts)}. An explicit clock time always wins. Preserve the requested day: if the suggested time already passed today, choose a reasonable later time within that same part of today if one remains; otherwise ask. Do not silently move an explicitly requested day. For create/edit return a complete schedule using an ISO offset instant in at/startAt. For a wall-clock recurrence choose an IANA timeZone and local hour/minute. Weekdays use 1=Monday through 7=Sunday. "Every 3rd Sunday of the month" uses kind=monthly_weekday, daysOfWeek=[7], weekOfMonth=3. For the last weekday of a month use weekOfMonth=-1; a fifth weekday occurs only in months that have one. "Starting the 10th of every month, every Friday" uses kind=monthly_weekly, daysOfWeek=[5], startDayOfMonth=10; the cutoff resets each month. For every month from the 10th through the 22nd, use kind=monthly_range, startDayOfMonth=10, endDayOfMonth=22 (inclusive), and daysOfWeek=[] for daily, or the requested weekday numbers (1 through 5 for weekdays). For multiple monthly ranges at one local time, or one monthly range repeating every N days, use monthly_ranges with {startDay,endDay,everyDays} per inclusive range. Every other day from the 1st through the 10th then daily from the 10th through the 22nd each month uses (1,10,2) and (10,22,1). Every three days from the 4th through the 16th each month uses (4,16,3). Each interval starts on its range's first day and resets monthly. Clarify continuous ranges crossing month-end, different times per range, or unsupported combinations. Use ranges=[] for other kinds. Use startAt for the earliest allowed occurrence, not for the repeating monthly bounds. A request like "every 5 minutes until done" is a one-time occurrence with repeatUntilDoneMinutes=5, not a perpetual interval rule. For an edit, provide the entire replacement schedule when changing timing; otherwise kind=null preserves it. Use clearRepeatUntilDone=true only if the user removes those nudges. If the user revises a pending creation, return action=create with full revised fields. Use delete for delete/remove/erase requests: it permanently erases the reminder and its related records after confirmation. Cancel only stops scheduling and retains history. Never offer dismiss. Keep responses short. Never invent a target ID.`,
     input: JSON.stringify({ utterance, history, pendingProposal: pending ? { action: pending.action, targetId: pending.targetId, title: pending.title, notes: pending.notes, rule: pending.rule, repeatUntilDoneMinutes: pending.repeatUntilDoneMinutes, snoozeMinutes: pending.snoozeMinutes } : null,
       candidates: candidates.map(r => ({ id: r.id, title: r.title, status: r.status, rule: r.rule, repeatUntilDoneMinutes: r.repeatUntilDoneMinutes, nextDueAt: r.nextDueAt })) }),
   });

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { nextOccurrence, previewOccurrences, type ReminderRecord } from '../src/schedule';
+import { readFileSync } from 'node:fs';
+import { nextOccurrence, previewOccurrences, type ReminderRecord, type ScheduleRule } from '../src/schedule';
 import { afterDelivery, applyReminderAction, canPersistDelivery, currentAlertId, reminderGroup, reminderSection } from '../src/reminderState';
 
+const monthlyRangeCases: { name: string; rule: Extract<ScheduleRule, { kind: 'monthly_ranges' }>;
+  after: string; count: number; expected: string[] }[] = JSON.parse(readFileSync(
+    new URL('../../android/app/src/test/resources/monthly-ranges.json', import.meta.url), 'utf8'));
 const ms = (value: string) => Date.parse(value);
 const iso = (value: number | null) => value === null ? null : new Date(value).toISOString();
 
@@ -16,6 +20,26 @@ function reminder(partial: Partial<ReminderRecord> = {}): ReminderRecord {
 }
 
 describe('deterministic recurrence', () => {
+  it.each(monthlyRangeCases)('$name', ({ rule, after, count, expected }) => {
+    expect(previewOccurrences(rule, ms(after), count)).toEqual(expected.map(ms));
+  });
+
+  it.each([[], [null], [{}], [{ startDay: 1, endDay: 2 }], ...[
+    [0, 10, 1], [1, 32, 1], [3, 2, 1], [1.5, 3, 1], [1, 2.5, 1],
+    [1, 5, 0], [1, 5, -1], [1, 5, 1.5], [1, 5, Number.MAX_SAFE_INTEGER + 1],
+  ].map(([startDay, endDay, everyDays]) => [{ startDay, endDay, everyDays }])].map(ranges => ({ ranges })))
+    ('rejects invalid monthly ranges $ranges', ({ ranges }) => {
+      expect(() => nextOccurrence({ ...monthlyRangeCases[0].rule, ranges } as ScheduleRule, 0)).toThrow();
+    });
+
+  it('advances Done and caps snooze at the first daily occurrence', () => {
+    const due = ms('2026-01-09T09:00:00Z');
+    const next = ms('2026-01-10T09:00:00Z');
+    const r = reminder({ rule: monthlyRangeCases[0].rule, currentScheduledAt: due, lastScheduledAt: due, lastSentAt: due });
+    expect(applyReminderAction(r, 'done', due, null, `r1_${due}`).nextDueAt).toBe(next);
+    expect(applyReminderAction(r, 'snooze', due, 1600, `r1_${due}`).nextDueAt).toBe(next);
+  });
+
   it('includes both monthly range endpoints and rolls into the next month', () => {
     const rule = { kind: 'monthly_range', startDayOfMonth: 10, endDayOfMonth: 22,
       startAt: '2026-10-01T00:00:00Z', timeZone: 'UTC', hour: 9, minute: 0 } as const;

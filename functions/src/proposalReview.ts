@@ -18,6 +18,14 @@ function cadence(rule: ScheduleRule): string {
     }
     case 'monthly_weekly':
       return `Every ${rule.daysOfWeek!.map(day => weekdays[day - 1]).join(', ')} from day ${rule.startDayOfMonth} each month`;
+    case 'monthly_ranges': {
+      const parts = rule.ranges.map(({ startDay, endDay, everyDays }) => {
+        const interval = everyDays === 1 ? 'daily' : `every ${everyDays} days`;
+        return startDay === endDay ? `on day ${startDay}` : `${interval} from day ${startDay} through day ${endDay}`;
+      });
+      const last = parts.pop();
+      return `Each month, ${parts.length ? parts.join(', ') + ', and ' : ''}${last}`;
+    }
     case 'monthly_range': {
       const days = rule.daysOfWeek?.length ? rule.daysOfWeek.map(day => weekdays[day - 1]).join(', ') : 'day';
       return `Every ${days} from day ${rule.startDayOfMonth} through day ${rule.endDayOfMonth} each month`;

@@ -1,6 +1,14 @@
 import { Temporal } from '@js-temporal/polyfill';
 
+export interface MonthlyRange {
+  startDay: number;
+  endDay: number;
+  everyDays: number;
+}
+
 export type ScheduleRule =
+  | { kind: 'monthly_ranges'; startAt: string; timeZone: string; hour: number; minute: number;
+      ranges: MonthlyRange[]; endAt?: string }
   | { kind: 'once'; at: string }
   | { kind: 'interval'; startAt: string; everyMinutes: number; endAt?: string }
   | {
@@ -73,6 +81,15 @@ export function validateRule(rule: ScheduleRule): void {
       !Number.isInteger(rule.minute) || rule.minute < 0 || rule.minute > 59) {
     throw new Error('Invalid local time.');
   }
+  if (rule.kind === 'monthly_ranges') {
+    if (!Array.isArray(rule.ranges) || !rule.ranges.length || rule.ranges.some(range =>
+      !range || !Number.isInteger(range.startDay) || !Number.isInteger(range.endDay) ||
+      range.startDay < 1 || range.endDay > 31 || range.startDay > range.endDay ||
+      !Number.isSafeInteger(range.everyDays) || range.everyDays < 1)) {
+      throw new Error('Each monthly range needs ordered days from 1 to 31 and a positive whole-day interval.');
+    }
+    return;
+  }
   if (['weekly', 'monthly_weekday', 'monthly_weekly'].includes(rule.kind) &&
       (!rule.daysOfWeek?.length || rule.daysOfWeek.some(d => !Number.isInteger(d) || d < 1 || d > 7))) {
     throw new Error('Weekdays must be numbered 1 to 7.');
@@ -121,6 +138,8 @@ export function nextOccurrence(rule: ScheduleRule, afterMs: number): number | nu
   const localStart = Temporal.Instant.fromEpochMilliseconds(from).toZonedDateTimeISO(rule.timeZone).toPlainDate();
   for (let i = 0; i < 366 * MAX_YEARS; i++) {
     const date = localStart.add({ days: i });
+    if (rule.kind === 'monthly_ranges' && !rule.ranges.some(({ startDay, endDay, everyDays }) =>
+      date.day >= startDay && date.day <= endDay && (date.day - startDay) % everyDays === 0)) continue;
     if (rule.kind === 'weekly' && !rule.daysOfWeek?.includes(date.dayOfWeek)) continue;
     if (rule.kind === 'monthly_weekday') {
       if (date.dayOfWeek !== rule.daysOfWeek![0]) continue;

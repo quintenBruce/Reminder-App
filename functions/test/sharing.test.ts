@@ -31,6 +31,7 @@ import { saveProfile, friendInvite } from '../src/social';
 import { resolveFriend } from '../src/friendMatching';
 import { applyReminderAction } from '../../shared/src/reminderState';
 import type { Proposal } from '../src/index';
+import { checkedRule, type ScheduleDecision } from '../src/scheduleDecision';
 
 function proposal(id = 'p'): Proposal {
   return { id, conversationId: 'c', action: 'create', targetId: null, baseVersion: null, originalWording: 'test',
@@ -46,6 +47,28 @@ function seed(p: Proposal) {
 }
 beforeEach(() => fake.data.clear());
 describe('shared reminder transactions', () => {
+  it('replaces a legacy rule in the canonical reminder and each view', async () => {
+    const p = proposal();
+    p.rule = { kind: 'monthly_range', startAt: '2026-01-01T00:00:00Z', timeZone: 'UTC',
+      hour: 9, minute: 0, startDayOfMonth: 1, endDayOfMonth: 10 };
+    seed(p);
+    const { reminderId } = await commitShared('a', p, false);
+    const decision: ScheduleDecision = { ...p.rule, kind: 'monthly_ranges', at: null, endAt: null,
+      everyMinutes: null, daysOfWeek: [], dayOfMonth: null, weekOfMonth: null, month: null,
+      startDayOfMonth: null, endDayOfMonth: null,
+      ranges: [{ startDay: 1, endDay: 10, everyDays: 2 }, { startDay: 10, endDay: 22, everyDays: 1 }] };
+    const rule = checkedRule(decision, { rule: p.rule });
+    expect(rule).toEqual({ kind: 'monthly_ranges', startAt: p.rule.startAt, timeZone: 'UTC',
+      hour: 9, minute: 0, ranges: decision.ranges });
+    expect(checkedRule({ ...decision, kind: null, ranges: [] }, { rule })).toEqual(rule);
+    const edit: Proposal = { ...p, id: 'edit', action: 'edit', sharedVersion: 1, targetId: reminderId, rule };
+    seed(edit);
+    await commitShared('a', edit, false);
+    for (const collection of ['sharedReminders', 'users/a/reminders', 'users/b/reminders']) {
+      expect(fake.data.get(`${collection}/${reminderId}`).rule).toEqual(rule);
+    }
+  });
+
   it('replays a committed proposal after expiry instead of creating another reminder', async () => {
     const p = proposal(); seed(p);
     const result = await commitShared('a', p, true);

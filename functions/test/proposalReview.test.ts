@@ -7,6 +7,15 @@ const base = {
 };
 
 describe('buildProposalReview', () => {
+  it.each(['create', 'edit'])('describes both monthly ranges for %s', action => {
+    const { review, readback } = buildProposalReview({ ...base, action, rule: {
+      kind: 'monthly_ranges', startAt: '2026-01-01T00:00:00Z', timeZone: 'UTC', hour: 9, minute: 0,
+      ranges: [{ startDay: 1, endDay: 10, everyDays: 2 }, { startDay: 10, endDay: 22, everyDays: 1 }],
+    } });
+    expect(review.recurrence).toBe('Each month, every 2 days from day 1 through day 10, and daily from day 10 through day 22');
+    expect(readback).toContain(review.recurrence + ' at 9:00 AM UTC');
+  });
+
   it.each(['create', 'edit'])('gives %s a structured schedule and a Central Time readback', action => {
     const { review, readback } = buildProposalReview({
       ...base, action, rule: { kind: 'interval', everyMinutes: 120, startAt: '2026-07-02T18:00:00Z',

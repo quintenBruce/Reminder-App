@@ -162,13 +162,20 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
 
     private var inviteToken: String? = null
     private var invitePreviewJob: Job? = null
-    private fun accountTask(block: suspend () -> Unit) {
+    private var friendChanges = 0L
+
+    private fun accountTask(onError: ((String) -> Unit)? = null, block: suspend () -> Unit) {
         if (mutable.value.busy) return
         val uid = mutable.value.uid ?: return
         mutable.update { it.copy(busy = true) }
         viewModelScope.launch {
             try { block() } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (mutable.value.uid == uid) notice(error.message ?: "Request failed") }
+            catch (error: Exception) {
+                if (mutable.value.uid == uid) {
+                    val message = error.message ?: "Request failed"
+                    if (onError != null) onError(message) else notice(message)
+                }
+            }
             finally { if (mutable.value.uid == uid) mutable.update { it.copy(busy = false) } }
         }
     }
@@ -213,23 +220,57 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     fun saveProfile(name: String, username: String) = accountTask {
         repo.call("saveProfile", mapOf("displayName" to name, "username" to username)); loadProfile()
     }
+    fun updateDisplayName(name: String, onSaved: () -> Unit, onError: (String) -> Unit) = accountTask(onError) {
+        val uid = mutable.value.uid ?: return@accountTask
+        val saved = repo.call("updateDisplayName", mapOf("displayName" to name))["displayName"] as String
+        if (mutable.value.uid != uid) return@accountTask
+        profileJob?.cancel()
+        profileWaiting = false
+        prefs.edit().putString("profile_name:$uid", saved).apply()
+        mutable.update { it.copy(displayName = saved, profileChecking = false, profileLoaded = true) }
+        onSaved()
+    }
+
+    fun setFriendNickname(friendUid: String, nickname: String, onSaved: () -> Unit, onError: (String) -> Unit) =
+        accountTask(onError) {
+            val uid = mutable.value.uid ?: return@accountTask
+            val result = repo.call("setFriendNickname", mapOf("uid" to friendUid, "nickname" to nickname))
+            val saved = result["nickname"] as? String
+            if (mutable.value.uid != uid) return@accountTask
+            friendChanges++
+            mutable.update { state ->
+                state.copy(friends = state.friends.map { friend ->
+                    if (friend["uid"] != friendUid) friend
+                    else if (saved == null) friend - "nickname"
+                    else friend + ("nickname" to saved)
+                })
+            }
+            onSaved()
+        }
+
     fun loadFriends() {
         val uid = mutable.value.uid ?: return
         if (mutable.value.friendsRefreshing) return
+        val revision = friendChanges
         mutable.update { it.copy(friendsRefreshing = true) }
         viewModelScope.launch {
             try {
                 val result = repo.call("listFriends")["friends"] as? List<*> ?: emptyList<Any>()
                 val friends = result.mapNotNull { item ->
-                    (item as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value.toString() }
+                    (item as? Map<*, *>)?.entries?.mapNotNull { entry ->
+                        (entry.value as? String)?.let { entry.key.toString() to it }
+                    }?.toMap()
                 }
-                if (mutable.value.uid == uid) mutable.update { it.copy(friends = friends) }
+                if (mutable.value.uid == uid && friendChanges == revision) mutable.update { it.copy(friends = friends) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 if (mutable.value.uid == uid) notice(error.message ?: "Could not refresh friends.")
             } finally {
-                if (mutable.value.uid == uid) mutable.update { it.copy(friendsRefreshing = false) }
+                if (mutable.value.uid == uid) {
+                    mutable.update { it.copy(friendsRefreshing = false) }
+                    if (friendChanges != revision) loadFriends()
+                }
             }
         }
     }
@@ -245,7 +286,11 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
     fun removeFriend(uid: String) = accountTask {
-        repo.call("removeFriend", mapOf("uid" to uid)); mutable.update { it.copy(friends = it.friends.filter { f -> f["uid"] != uid }) }
+        val owner = mutable.value.uid ?: return@accountTask
+        repo.call("removeFriend", mapOf("uid" to uid))
+        if (mutable.value.uid != owner) return@accountTask
+        friendChanges++
+        mutable.update { it.copy(friends = it.friends.filter { f -> f["uid"] != uid }) }
     }
     fun receiveInvite(token: String) {
         if (!token.matches(Regex("[A-Za-z0-9_-]{1,128}"))) return

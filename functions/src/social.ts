@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getFirestore } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
-import { authorize, consume, identifier, limits, profileInput } from './limits';
+import { authorize, consume, displayNameInput, identifier, limits, profileInput } from './limits';
 
 const options = { region: process.env.FUNCTIONS_REGION || 'us-south1', maxInstances: 2 };
 const user = (uid: string) => getFirestore().collection('users').doc(uid);
@@ -24,6 +24,44 @@ export const saveProfile = onCall(options, async request => {
   });
   return { profile };
 });
+export const updateDisplayName = onCall(options, async request => {
+  const uid = await authorize(request), displayName = displayNameInput(request.data?.displayName);
+  const db = getFirestore(), accountRef = user(uid);
+  await db.runTransaction(async tx => {
+    const account = await tx.get(accountRef);
+    if (!account.get('profile')) throw new HttpsError('failed-precondition', 'Complete your profile first.');
+    if (account.get('profile.displayName') === displayName) return;
+    const friends = await tx.get(accountRef.collection('friends').limit(limits.friends));
+    const token = account.get('inviteToken');
+    const inviteRef = typeof token === 'string' ? db.collection('friendInvites').doc(token) : null;
+    const [reciprocals, invite] = await Promise.all([
+      Promise.all(friends.docs.map(doc => tx.get(user(doc.id).collection('friends').doc(uid)))),
+      inviteRef ? tx.get(inviteRef) : null,
+    ]);
+    tx.update(accountRef, { 'profile.displayName': displayName });
+    for (const reciprocal of reciprocals) {
+      if (reciprocal.exists) tx.update(reciprocal.ref, { displayName });
+    }
+    if (invite?.exists && invite.get('uid') === uid) tx.update(invite.ref, { 'profile.displayName': displayName });
+  });
+  return { displayName };
+});
+
+export const setFriendNickname = onCall(options, async request => {
+  const uid = await authorize(request), friend = identifier(request.data?.uid);
+  const input = request.data?.nickname;
+  if (typeof input !== 'string' || input.trim().length > 60 || /\p{Cc}/u.test(input))
+    throw new HttpsError('invalid-argument', 'Enter a nickname of up to 60 characters.');
+  const nickname = input.trim() || null;
+  const ref = user(uid).collection('friends').doc(friend);
+  await getFirestore().runTransaction(async tx => {
+    const entry = await tx.get(ref);
+    if (!entry.exists) throw new HttpsError('not-found', 'This person is no longer in your friends list.');
+    tx.update(ref, { nickname });
+  });
+  return { nickname };
+});
+
 export const listFriends = onCall(options, async request => {
   const uid = await authorize(request);
   const friends = await user(uid).collection('friends').limit(limits.friends).get();
@@ -59,8 +97,8 @@ export const friendInvite = onCall(options, async request => {
     if (!account.get('profile')) throw new HttpsError('failed-precondition', 'Complete your profile first.');
     const exists = mine.docs.some(doc => doc.id === sender);
     if (!exists && (mine.size >= limits.friends || theirs.size >= limits.friends)) throw new HttpsError('resource-exhausted', 'Friend limit reached.');
-    tx.set(user(uid).collection('friends').doc(sender), senderAccount.get('profile'));
-    tx.set(user(sender).collection('friends').doc(uid), account.get('profile'));
+    tx.set(user(uid).collection('friends').doc(sender), senderAccount.get('profile'), { merge: true });
+    tx.set(user(sender).collection('friends').doc(uid), account.get('profile'), { merge: true });
     tx.update(ref, { acceptedBy: uid });
     return { profile: invite.get('profile'), accepted: true };
   });

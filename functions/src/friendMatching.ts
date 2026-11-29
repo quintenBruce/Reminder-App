@@ -1,4 +1,4 @@
-export type Friend = { uid: string; displayName: string; username: string };
+export type Friend = { uid: string; displayName: string; username: string; nickname?: string | null };
 const fold = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().trim();
 const words = (s: string): string[] => fold(s).match(/[\p{L}\p{N}]+/gu) ?? [];
 const compact = (parts: string[]) => parts.join('');
@@ -36,17 +36,20 @@ export function resolveFriend(name: string, friends: Friend[]): { matches: Frien
   const usernames = friends.filter(f => fold(f.username) === handle);
   if (name.trim().startsWith('@') && usernames.length) return strong(usernames);
   const exact = friends.filter(f => fold(f.username) === handle || words(f.displayName).join(' ') === parts.join(' '));
-  if (exact.length) return strong(exact);
+  const nicknames = friends.filter(f => words(f.nickname ?? '').join(' ') === parts.join(' '));
+  if (exact.length && !nicknames.length) return strong(exact);
   const alternate = friends.filter(f => {
     const full = words(f.displayName);
     return sorted(full) === sorted(parts) || compact(full) === query || parts.every(part => full.includes(part));
   });
-  if (alternate.length) return strong(alternate);
+  const strongMatches = [...new Set([...exact, ...nicknames, ...alternate])];
+  if (strongMatches.length) return strong(strongMatches);
   const maxEdits = query.length >= 8 ? 2 : query.length >= 4 ? 1 : 0;
   const phonetic = sound(query);
   return { matches: friends.filter(f => {
     const full = words(f.displayName);
-    const aliases = [compact(words(f.username)), compact(full), ...full];
+    const nickname = words(f.nickname ?? '');
+    const aliases = [compact(words(f.username)), compact(full), ...full, compact(nickname), ...nickname];
     return aliases.some(alias => (maxEdits > 0 && distance(alias, query) <= maxEdits) ||
       (query.length >= 4 && phonetic.length >= 2 && sound(alias) === phonetic));
   }) };

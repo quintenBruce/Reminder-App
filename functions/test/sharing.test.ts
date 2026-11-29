@@ -3,19 +3,31 @@ const fake = vi.hoisted(() => {
   const data = new Map<string, any>();
   let tail = Promise.resolve();
   const ref = (path: string): any => ({ path, id: path.split('/').at(-1), collection: (s: string) => ref(`${path}/${s}`),
-    doc: (s = `event${data.size}`) => ref(`${path}/${s}`), where: (key: string, _op: string, value: unknown) => ({ path, filter: { key, value } }) });
+    doc: (s = `event${data.size}`) => ref(`${path}/${s}`), where: (key: string, _op: string, value: unknown) => ({ path, filter: { key, value } }),
+    limit: (limit: number) => ({ path, limit, get: async () => query({ path, limit }) }) });
   const snap = (path: string) => ({ ref: ref(path), id: path.split('/').at(-1), exists: data.has(path), data: () => structuredClone(data.get(path)),
     get: (key: string) => key.split('.').reduce((v, k) => v?.[k], data.get(path)) });
+  const query = (r: any) => {
+    const docs = [...data.keys()].filter(p => p.startsWith(r.path + '/') && p.split('/').length === r.path.split('/').length + 1)
+      .filter(p => !r.filter || data.get(p)?.[r.filter.key] === r.filter.value).slice(0, r.limit ?? Infinity).map(snap);
+    return { docs, size: docs.length };
+  };
   const db = { collection: (s: string) => ref(s), runTransaction: (fn: any) => {
     const result = tail.then(async () => {
       const writes: (() => void)[] = [];
       const tx = { get: async (r: any) => {
         if (r.path.split('/').length % 2 === 0) return snap(r.path);
-        const docs = [...data.keys()].filter(p => p.startsWith(r.path + '/') && p.split('/').length === r.path.split('/').length + 1)
-          .filter(p => !r.filter || data.get(p)?.[r.filter.key] === r.filter.value).map(snap);
-        return { docs, size: docs.length };
+        return query(r);
       }, set: (r: any, value: any, options?: any) => writes.push(() => data.set(r.path, options?.merge ? { ...data.get(r.path), ...value } : structuredClone(value))),
-      update: (r: any, value: any) => writes.push(() => data.set(r.path, { ...data.get(r.path), ...structuredClone(value) })),
+      update: (r: any, value: any) => writes.push(() => {
+        const document = structuredClone(data.get(r.path));
+        for (const [field, next] of Object.entries(value)) {
+          const path = field.split('.'), key = path.pop()!;
+          const parent = path.reduce((object, part) => object[part], document);
+          parent[key] = structuredClone(next);
+        }
+        data.set(r.path, document);
+      }),
       create: (r: any, value: any) => writes.push(() => data.set(r.path, structuredClone(value))),
       delete: (r: any) => writes.push(() => data.delete(r.path)) };
       const value = await fn(tx); writes.forEach(write => write()); return value;
@@ -27,7 +39,7 @@ const fake = vi.hoisted(() => {
 vi.mock('firebase-admin/firestore', () => ({ getFirestore: () => fake.db }));
 import { commitShared, removeShared } from '../src/sharing';
 import { authorize, consume, profileInput, quotaWindows } from '../src/limits';
-import { saveProfile, friendInvite } from '../src/social';
+import { saveProfile, friendInvite, listFriends, updateDisplayName, setFriendNickname } from '../src/social';
 import { resolveFriend } from '../src/friendMatching';
 import { applyReminderAction } from '../../shared/src/reminderState';
 import type { Proposal } from '../src/index';
@@ -46,6 +58,76 @@ function seed(p: Proposal) {
   fake.data.set('users/a/conversations/c', { state: 'draft' });
 }
 beforeEach(() => fake.data.clear());
+
+describe('editable profile names and private nicknames', () => {
+  function request(uid: string, data: Record<string, unknown> = {}): any {
+    return { auth: { uid, token: { firebase: { sign_in_provider: 'google.com' }, email_verified: true } }, data };
+  }
+
+  beforeEach(() => {
+    const alice = { displayName: 'Alice', username: 'alice' };
+    const bob = { displayName: 'Bob', username: 'bob' };
+    fake.data.set('users/a', { profile: alice, inviteToken: 'current' });
+    fake.data.set('users/b', { profile: bob });
+    fake.data.set('usernames/alice', { uid: 'a' });
+    fake.data.set('users/a/friends/b', { ...bob, nickname: 'Bobby' });
+    fake.data.set('users/b/friends/a', { ...alice, nickname: 'Al' });
+    fake.data.set('friendInvites/current', { uid: 'a', profile: alice, expiresAt: Date.now() + 60_000 });
+  });
+
+  it('updates reciprocal names and the current invite while preserving handles and nicknames', async () => {
+    fake.data.set('users/a/friends/missing', { displayName: 'Missing', username: 'missing' });
+    await expect(updateDisplayName.run(request('a', { displayName: '  Álison  ' }))).resolves.toEqual({ displayName: 'Álison' });
+    const { friends } = await listFriends.run(request('b'));
+    expect(friends).toEqual([{ uid: 'a', displayName: 'Álison', username: 'alice', nickname: 'Al' }]);
+    expect(resolveFriend('Alison', friends as Parameters<typeof resolveFriend>[1]).selected?.uid).toBe('a');
+    expect(fake.data.get('users/a/friends/b').nickname).toBe('Bobby');
+    expect(fake.data.has('users/missing/friends/a')).toBe(false);
+    expect(fake.data.get('usernames/alice')).toEqual({ uid: 'a' });
+    expect(fake.data.get('friendInvites/current').profile).toEqual({ displayName: 'Álison', username: 'alice' });
+  });
+
+  it.each(['   ', 'A\nB', 'x'.repeat(61)])('rejects invalid display name %j', async displayName => {
+    await expect(updateDisplayName.run(request('a', { displayName }))).rejects.toMatchObject({ code: 'invalid-argument' });
+  });
+
+  it('sets and clears a nickname only for the owner', async () => {
+    await expect(setFriendNickname.run(request('a', { uid: 'b', nickname: '  Rob  ' }))).resolves.toEqual({ nickname: 'Rob' });
+    expect(fake.data.get('users/a/friends/b')).toEqual({ displayName: 'Bob', username: 'bob', nickname: 'Rob' });
+    expect(fake.data.get('users/b/friends/a').nickname).toBe('Al');
+    expect(fake.data.get('users/b').profile).toEqual({ displayName: 'Bob', username: 'bob' });
+    await expect(setFriendNickname.run(request('a', { uid: 'b', nickname: '  ' }))).resolves.toEqual({ nickname: null });
+    expect(fake.data.get('users/a/friends/b').displayName).toBe('Bob');
+    await expect(setFriendNickname.run(request('a', { uid: 'b', nickname: 'x'.repeat(61) }))).rejects.toMatchObject({ code: 'invalid-argument' });
+    await expect(setFriendNickname.run(request('a', { uid: 'b', nickname: 'A\tB' }))).rejects.toMatchObject({ code: 'invalid-argument' });
+    fake.data.delete('users/a/friends/b');
+    await expect(setFriendNickname.run(request('a', { uid: 'b', nickname: 'Rob' }))).rejects.toMatchObject({ code: 'not-found' });
+  });
+
+  it('preserves both nicknames on acceptance and retry between existing friends', async () => {
+    const accept = request('b', { token: 'current', accept: true });
+    await friendInvite.run(accept);
+    await friendInvite.run(accept);
+    expect(fake.data.get('users/a/friends/b').nickname).toBe('Bobby');
+    expect(fake.data.get('users/b/friends/a').nickname).toBe('Al');
+  });
+
+  it('uses exact nicknames and confirms collisions or fuzzy nickname matches', () => {
+    const friends = [
+      { uid: 'a', username: 'alice', displayName: 'Alice', nickname: 'Bobby' },
+      { uid: 'b', username: 'bob', displayName: 'Bobby Ward', nickname: 'Robert' },
+      { uid: 'c', username: 'charlie', displayName: 'Charlie', nickname: 'Robert' },
+    ];
+    expect(resolveFriend('Bobby', friends).matches.map(f => f.uid)).toEqual(['a', 'b']);
+    expect(resolveFriend('Bobby', friends).selected).toBeUndefined();
+    expect(resolveFriend('Robert', friends).matches).toHaveLength(2);
+    expect(resolveFriend('Robert', friends).selected).toBeUndefined();
+    expect(resolveFriend('@bob', friends).selected?.uid).toBe('b');
+    expect(resolveFriend('Bobby', friends.slice(0, 1)).selected?.uid).toBe('a');
+    expect(resolveFriend('Boby', friends.slice(0, 1))).toMatchObject({ matches: [friends[0]] });
+    expect(resolveFriend('Boby', friends.slice(0, 1)).selected).toBeUndefined();
+  });
+});
 describe('shared reminder transactions', () => {
   it('replaces a legacy rule in the canonical reminder and each view', async () => {
     const p = proposal();

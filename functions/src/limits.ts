@@ -51,10 +51,15 @@ export function identifier(value: unknown): string {
   return value;
 }
 
-export function profileInput(name: unknown, username: unknown) {
+export function displayNameInput(name: unknown): string {
   if (typeof name !== 'string' || !name.trim() || name.trim().length > 60 || /[\x00-\x1f]/.test(name))
     throw new HttpsError('invalid-argument', 'Enter a name of 1–60 characters.');
+  return name.trim();
+}
+
+export function profileInput(name: unknown, username: unknown) {
+  const displayName = displayNameInput(name);
   if (typeof username !== 'string' || !/^[a-zA-Z0-9_]{3,24}$/.test(username))
     throw new HttpsError('invalid-argument', 'Username must be 3–24 letters, numbers, or underscores.');
-  return { displayName: name.trim(), username: username.toLowerCase() };
+  return { displayName, username: username.toLowerCase() };
 }

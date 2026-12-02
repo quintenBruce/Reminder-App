@@ -54,7 +54,11 @@ class RemindRepository(private val context: Context) {
                         AlertScheduler(context).reschedule(uid)
                         ReminderWidgetProvider.update(context)
                     }
-                    onReminders(if (snapshot.metadata.isFromCache) reminders else store.reminders(uid))
+                    onReminders(if (snapshot.metadata.isFromCache) {
+                        val local = store.reminders(uid)
+                        val queued = store.pendingSaves(uid).map { it.id }.toSet()
+                        (local.filter { it.id in queued } + reminders).distinctBy { it.id }
+                    } else store.reminders(uid))
                 }
             }
         eventListener = database.collection("users").document(uid).collection("events")

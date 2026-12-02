@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getFirestore } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
@@ -13,14 +12,14 @@ const mirror = (uid: string, id: string) => user(uid).collection('reminders').do
 
 // These per-account documents are delivery views, never independent editable copies.
 // All shared content/membership writes go through the canonical record transaction.
-export async function commitShared(uid: string, p: Proposal, priority: boolean) {
-  const db = getFirestore(), id = p.targetId || randomUUID(), now = Date.now();
+export async function commitShared(uid: string, p: Proposal, priority: boolean, acceptedAt: number | null = null) {
+  const db = getFirestore(), id = p.targetId || p.id, now = Date.now();
   return db.runTransaction(async tx => {
     const proposalRef = user(uid).collection('proposals').doc(p.id);
     const conversation = user(uid).collection('conversations').doc(p.conversationId);
     const [fresh, canonical, conv, account] = await Promise.all([tx.get(proposalRef), tx.get(shared(id)), tx.get(conversation), tx.get(user(uid))]);
     if (fresh.get('committedResult')) return fresh.get('committedResult');
-    if (!fresh.exists || now > fresh.get('expiresAt') || !canConfirmDraft(conv.get('state')))
+    if (!fresh.exists || (acceptedAt === null && now > fresh.get('expiresAt')) || !canConfirmDraft(conv.get('state')))
       throw new HttpsError('failed-precondition', 'Proposal expired or abandoned. Ask again.', { reason: 'proposal_expired' });
     if (!account.get('profile')) throw new HttpsError('failed-precondition', 'Complete your profile first.');
     const old = canonical.data();
@@ -43,11 +42,13 @@ export async function commitShared(uid: string, p: Proposal, priority: boolean) 
       const active = await Promise.all(activating.map(member => tx.get(user(member).collection('reminders').where('status', '==', 'active'))));
       if (active.some(result => result.size >= limits.active)) throw new HttpsError('resource-exhausted', 'A participant has reached the active reminder limit.');
     }
+    const creatorDue = acceptedAt !== null && p.rule ? nextOccurrence(p.rule, acceptedAt) : null;
     const due = canceled || preserveDelivery ? null : nextOccurrence(p.rule!, now);
-    if (!canceled && !preserveDelivery && due === null) throw new HttpsError('failed-precondition', 'The proposed time has passed.', { reason: 'schedule_passed' });
+    if (!canceled && !preserveDelivery && due === null && creatorDue === null) throw new HttpsError('failed-precondition', 'The proposed time has passed.', { reason: 'schedule_passed' });
     const names = profiles.map(profile => profile.get('profile.displayName') || 'Friend');
     const content = { title: p.title || old?.title, notes: p.notes || '', rule: p.rule || old?.rule,
       repeatUntilDoneMinutes: p.repeatUntilDoneMinutes, priority,
+      ...(p.completionPreference ? { completionPreference: p.completionPreference } : {}),
       participantIds: ids, participantNames: names, version, updatedAt: now,
       status: canceled ? 'canceled' : 'active', createdAt: old?.createdAt || now, createdBy: old?.createdBy || uid };
     tx.set(shared(id), content);
@@ -56,7 +57,9 @@ export async function commitShared(uid: string, p: Proposal, priority: boolean) 
       tx.set(mirror(member, id), { ...(preserveDelivery ? views[i].data() : {}), ...content, id, sharedId: id, sharedVersion: version,
         version: Number(views[i].get('version') || 0) + 1, priorityOverride: override,
         priority: override ?? priority, sharedPriority: priority,
-        ...(preserveDelivery ? { status: views[i].get('status') } : { nextDueAt: due, currentScheduledAt: null }) });
+        ...(preserveDelivery ? { status: views[i].get('status') } : { nextDueAt: member === uid && creatorDue !== null ? creatorDue : due, currentScheduledAt: null,
+          ...(due === null && member !== uid ? { status: 'completed' } : {}),
+          ...(acceptedAt !== null && member === uid ? { leaseUntil: now + 120_000 } : {}) }) });
       tx.create(user(member).collection('events').doc(), { reminderId: id, action: p.action, actorName: account.get('profile.displayName'), at: now });
     });
     const result = { reminderId: id, action: p.action, at: now };

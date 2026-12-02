@@ -12,7 +12,7 @@ class ActionReceiver : BroadcastReceiver() {
         val id = intent.getStringExtra("reminderId") ?: return
         val occurrenceId = intent.getStringExtra("occurrenceId") ?: return
         val alertId = intent.getStringExtra("alertId") ?: return
-        val action = intent.getStringExtra("actionName")?.takeIf { it == "done" || it == "snooze" } ?: return
+        val action = intent.getStringExtra("actionName")?.takeIf { it in setOf("done", "skip", "done_month", "done_week", "done_window") } ?: return
         val repo = RemindRepository(context)
         if (repo.cachedUid() != uid) return
         val store = (context.applicationContext as RemindApplication).store

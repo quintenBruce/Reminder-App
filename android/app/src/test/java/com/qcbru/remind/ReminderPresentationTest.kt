@@ -16,6 +16,24 @@ import java.util.TimeZone
 import org.json.JSONObject
 
 class ReminderPresentationTest {
+    @Test fun monthlyActionsUseOriginalOccurrenceAndPredictMatchingLocalSchedule() {
+        fun time(value: String) = Instant.parse(value).toEpochMilli()
+        val at = time("2026-12-12T14:00:00Z")
+        val rule = JSONObject("""{"kind":"monthly_ranges","timeZone":"America/Chicago","startAt":"2026-12-01T08:00:00-06:00",
+            "hour":8,"minute":0,"ranges":[{"startDay":1,"endDay":10,"everyDays":2},{"startDay":10,"endDay":22,"everyDays":1}]}""")
+        val reminder = Reminder("r", "Books", "", rule, "active", at + 1_800_000, at, at, at, null, null, 1, at)
+        val actions = com.qcbru.remind.data.reminderActions(reminder, at, at).associateBy { it.id }
+        assertEquals("Skip today", actions.getValue("skip").label)
+        assertEquals("Done for December", actions.getValue("done_month").label)
+        for (id in listOf("skip", "done", "done_month")) {
+            val updated = com.qcbru.remind.data.LocalActions.apply(reminder, "r_$at", id, at)
+            assertEquals(actions.getValue(id).next, updated.nextDueAt)
+        }
+        assertEquals(time("2026-12-13T14:00:00Z"), actions.getValue("skip").next)
+        assertEquals(time("2027-01-01T14:00:00Z"), actions.getValue("done_month").next)
+        assertEquals("Done for December", com.qcbru.remind.data.reminderActions(reminder, at, time("2027-01-01T13:00:00Z")).first().label)
+    }
+
     @Test fun snoozeOptionsExpireAtTheirLocalTimes() {
         fun labels(time: String) = calendarSnoozeOptions(ZonedDateTime.parse(time)).map { it.label }
 

@@ -42,6 +42,22 @@ class LocalStoreTest {
         assertEquals(listOf("09", "10", "11").map { java.time.Instant.parse("2026-01-${it}T09:00:00Z").toEpochMilli() }, dates)
     }
 
+    @Test fun queuedSaveSurvivesProcessRestartAndServerSnapshots() {
+        val pending = reminder("queued").copy(version = 0, priority = true)
+        store.queueSave("alice", pending, 100L)
+        store.close()
+        store = LocalStore(RuntimeEnvironment.getApplication())
+        store.replaceReminders("alice", emptyList())
+        assertEquals(listOf(LocalStore.PendingSave("queued", 100L, true)), store.pendingSaves("alice"))
+        assertTrue(store.pendingSaves("bob").isEmpty())
+        val server = pending.copy(version = 1, nextDueAt = 200L)
+        store.replaceReminders("alice", listOf(server))
+        assertEquals(0L, store.reminder("alice", "queued")?.version)
+        store.finishSave("alice", "queued")
+        store.replaceReminders("alice", listOf(server))
+        assertEquals(200L, store.reminder("alice", "queued")?.nextDueAt)
+    }
+
     @Test fun mirrorsAccountsSeparately() {
         store.replaceReminders("alice", listOf(reminder("a"), reminder("b")))
         store.replaceReminders("bob", listOf(reminder("b")))

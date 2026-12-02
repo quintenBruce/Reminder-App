@@ -27,6 +27,9 @@ import com.qcbru.remind.MainActivity
 import com.qcbru.remind.RemindApplication
 import com.qcbru.remind.RemindTheme
 import com.qcbru.remind.data.RemindRepository
+import com.qcbru.remind.data.ReminderAction
+import com.qcbru.remind.data.reminderActions
+import com.qcbru.remind.data.dateLabel
 
 class PriorityAlarmActivity : ComponentActivity() {
     private var listener: ListenerRegistration? = null
@@ -38,28 +41,33 @@ class PriorityAlarmActivity : ComponentActivity() {
         val uid = intent.getStringExtra("uid") ?: return finish()
         val id = intent.getStringExtra("reminderId") ?: return finish()
         val occurrence = intent.getStringExtra("occurrenceId") ?: return finish()
+        val scheduledAt = occurrence.removePrefix("${id}_").toLongOrNull() ?: return finish()
         val repo = RemindRepository(this)
         if (repo.auth.currentUser?.uid != uid || repo.cachedUid() != uid) return finish()
         val store = (application as RemindApplication).store
         val reminder = store.reminder(uid, id) ?: return finish()
-        if (!reminder.priority || !reminder.active || store.hasPendingAction(uid, occurrence)) return finish()
+        if (!reminder.priority || !reminder.active || store.hasPendingAction(uid, occurrence) ||
+            store.postedNotification(uid, id)?.occurrenceId != occurrence ||
+            reminder.lastAcknowledgedScheduledAt == scheduledAt) return finish()
         listener = FirebaseFirestore.getInstance().collection("users").document(uid).collection("reminders").document(id)
             .addSnapshotListener { doc, _ ->
-                if (doc != null && !doc.metadata.isFromCache && (!doc.exists() || doc.getString("status") != "active" ||
+                if (doc != null && !doc.metadata.isFromCache && ((!doc.exists() && reminder.version != 0L) ||
+                    (doc.exists() && (doc.getString("status") != "active" ||
                     doc.getLong("lastAcknowledgedScheduledAt") == occurrence.substringAfterLast('_').toLongOrNull() ||
                     doc.getBoolean("priority") != true ||
                     (reminder.sharedVersion != null && doc.getLong("sharedVersion") != reminder.sharedVersion) ||
                     (doc.getLong("lastScheduledAt") == null && doc.getLong("nextDueAt") != occurrence.substringAfterLast('_').toLongOrNull()) ||
-                    (doc.getLong("lastScheduledAt") ?: 0L) > (occurrence.substringAfterLast('_').toLongOrNull() ?: 0L))) finish()
+                    (doc.getLong("lastScheduledAt") ?: 0L) > scheduledAt)))) finish()
             }
         setContent {
             RemindTheme(dark = isSystemInDarkTheme()) {
                 PriorityAlarmScreen(
                     title = reminder.title,
                     notes = reminder.notes,
-                    onDone = {
+                    actions = reminderActions(reminder, scheduledAt),
+                    onAction = { action ->
                         val local = store.alertIds(uid, occurrence).any { store.isLocalAlert(uid, it) }
-                        repo.queueAction(uid, id, occurrence, "done", local)
+                        repo.queueAction(uid, id, occurrence, action, local)
                         finish()
                     },
                     onLater = {
@@ -83,7 +91,8 @@ class PriorityAlarmActivity : ComponentActivity() {
 private fun PriorityAlarmScreen(
     title: String,
     notes: String,
-    onDone: () -> Unit,
+    actions: List<ReminderAction>,
+    onAction: (String) -> Unit,
     onLater: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -136,8 +145,14 @@ private fun PriorityAlarmScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Button(onClick = onDone, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
-                        Text("Done for me")
+                    actions.filter { it.id != "snooze" }.forEach { action ->
+                        Button(onClick = { onAction(action.id) }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(action.label)
+                                Text(action.next?.let { "Next · ${dateLabel(it)}" } ?: "No further alerts scheduled",
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                     }
                     OutlinedButton(onClick = onLater, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
                         Text("Remind me later")

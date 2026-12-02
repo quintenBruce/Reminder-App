@@ -14,6 +14,7 @@ import com.qcbru.remind.data.Proposal
 import com.qcbru.remind.data.PushSync
 import com.qcbru.remind.data.RemindRepository
 import com.qcbru.remind.data.Reminder
+import com.qcbru.remind.data.Schedule
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +42,9 @@ data class RemindUiState(
     val attemptedProposalId: String? = null,
     val savedReceipt: SavedReminderReceipt? = null,
     val viewReminderId: String? = null,
+    val widgetComposeRequested: Boolean = false,
+    val widgetFocus: Boolean = false,
+    val scheduleFailures: Set<String> = emptySet(),
     val historyLoading: Boolean = false,
     val historyError: String? = null,
     val pendingSyncIds: Set<String> = emptySet(),
@@ -138,6 +142,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
             composerError = null, attemptedProposalId = null, savedReceipt = null, viewReminderId = null,
             detailReminderId = null, selectedSession = null, sessions = emptyList(), savedTurns = emptyList(), historyLoading = false, historyError = null,
             pendingSyncIds = store.pending(uid).map { action -> action.reminderId }.toSet(),
+            scheduleFailures = AlertScheduler(getApplication()).failedIds(uid),
             profileReady = prefs.contains("profile_username:$uid"), profileLoaded = prefs.contains("profile_username:$uid"),
             displayName = prefs.getString("profile_name:$uid", "") ?: "", username = prefs.getString("profile_username:$uid", "") ?: "",
             proposal = null, reminders = store.reminders(uid), notice = prefs.getString("sync_notice", "") ?: "") }
@@ -433,6 +438,7 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         val syncNotice = prefs.getString("sync_notice", "").orEmpty()
         mutable.update { it.copy(reminders = store.reminders(uid),
             pendingSyncIds = store.pending(uid).map { action -> action.reminderId }.toSet(),
+            scheduleFailures = AlertScheduler(getApplication()).failedIds(uid),
             notice = syncNotice.ifBlank { it.notice }) }
         if (syncNotice.isNotBlank()) prefs.edit().remove("sync_notice").apply()
         refreshAccess()
@@ -471,6 +477,16 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
             finally { if (mutable.value.uid == uid) mutable.update { it.copy(refreshing = false) } }
         }
     }
+
+    fun requestWidgetCompose() { mutable.update { it.copy(widgetComposeRequested = true) } }
+
+    fun openWidgetCompose() {
+        if (startFreshConversation()) {
+            mutable.update { it.copy(tab = "Ask", widgetComposeRequested = false, widgetFocus = true) }
+        }
+    }
+
+    fun consumeWidgetFocus() { mutable.update { it.copy(widgetFocus = false) } }
 
     fun setTab(tab: String) { mutable.update { it.copy(tab = tab) } }
     fun setTheme(theme: String) {
@@ -567,6 +583,40 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
                 proposalId = proposal.id, conversationId = current.conversationId, proposalPriority = proposal.priority))
             return
         }
+        if (proposal.action == "create" && proposal.rule != null) {
+            val now = System.currentTimeMillis()
+            val due = Schedule.next(proposal.rule, now)
+            if (due == null) {
+                notice("The scheduled time has passed. Choose a new time.")
+                return
+            }
+            val reminder = Reminder(
+                id = proposal.id, title = proposal.review?.title ?: "Reminder", notes = proposal.review?.notes.orEmpty(),
+                rule = proposal.rule, status = "active", nextDueAt = due, currentScheduledAt = null,
+                lastScheduledAt = null, lastSentAt = null, lastAcknowledgedScheduledAt = null,
+                repeatUntilDoneMinutes = proposal.nudgeMinutes, version = 0, updatedAt = now,
+                priority = requiredPriority, completionPreference = proposal.completionPreference,
+            )
+            try {
+                store.queueSave(uid, reminder, now)
+            } catch (error: android.database.SQLException) {
+                notice("Could not save the reminder. Try again.")
+                return
+            }
+            val scheduler = AlertScheduler(getApplication())
+            val scheduled = scheduler.schedule(uid, reminder)
+            if (!scheduled) scheduler.reportFailure(uid, reminder)
+            ActionSync.enqueue(getApplication())
+            freshConversation()
+            mutable.update { it.copy(busy = false, composerProgress = null, pendingMessage = null,
+                savedReceipt = SavedReminderReceipt(reminder.id, reminder.title, now)) }
+            refreshLocal()
+            mutable.update { it.copy(scheduleFailures = scheduler.failedIds(uid)) }
+            if (!scheduled) notice("Couldn't schedule this reminder. Open it to retry.")
+            reminderCreated.tryEmit(Unit)
+            completionHaptics.tryEmit(Unit)
+            return
+        }
         val request = ++composerRequest
         fun sameRequest() = requestMatches(request, composerRequest, uid, mutable.value.uid, current.conversationId, mutable.value.conversationId)
         mutable.update { it.copy(busy = true, composerProgress = ComposerProgress.SAVING, pendingMessage = message,
@@ -593,7 +643,22 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     fun retryFailedRequest() { mutable.value.failedRequest?.let { send(it) } }
     fun clearFailedRequest() { if (!mutable.value.busy) mutable.update { it.copy(failedRequest = null, composerError = null) } }
     fun viewSavedReminder() {
-        val id = mutable.value.savedReceipt?.reminderId ?: return
+        viewReminder(mutable.value.savedReceipt?.reminderId ?: return)
+    }
+
+    fun retrySchedule(id: String) {
+        val uid = mutable.value.uid ?: return
+        val reminder = store.reminder(uid, id) ?: return
+        val scheduler = AlertScheduler(getApplication())
+        if (scheduler.schedule(uid, reminder)) notice("Reminder scheduled")
+        else notice("Couldn't schedule this reminder. Try again.")
+        mutable.update { it.copy(scheduleFailures = scheduler.failedIds(uid)) }
+    }
+
+    fun viewReminder(id: String) {
+        mutable.value.uid?.let { uid ->
+            mutable.update { it.copy(scheduleFailures = AlertScheduler(getApplication()).failedIds(uid)) }
+        }
         mutable.update { it.copy(tab = "Upcoming", viewReminderId = id) }
         refresh()
     }
@@ -633,8 +698,8 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         val local = store.alertIds(uid, occurrence).any { store.isLocalAlert(uid, it) }
         repo.queueAction(uid, reminder.id, occurrence, action, local)
         refreshLocal()
-        notice(if (action == "done") "Marked done" else "Reminding you later")
-        if (action == "done") completionHaptics.tryEmit(Unit)
+        notice(if (action == "skip") "Skipped" else "Marked done")
+        completionHaptics.tryEmit(Unit)
     }
 
     fun requestSnoozeChooser(uid: String, reminderId: String, occurrenceId: String) {

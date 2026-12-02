@@ -33,6 +33,7 @@ export interface ReminderRecord {
   title: string;
   notes: string;
   originalWording: string;
+  completionPreference?: 'occurrence' | 'week' | 'month' | 'window';
   rule: ScheduleRule;
   repeatUntilDoneMinutes: number | null;
   status: 'active' | 'completed' | 'canceled';

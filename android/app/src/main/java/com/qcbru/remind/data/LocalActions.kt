@@ -6,11 +6,17 @@ object LocalActions {
         val scheduledAt = occurrenceId.substringAfterLast('_').toLongOrNull() ?: return reminder
         if (occurrenceId != "${reminder.id}_$scheduledAt") return reminder
         return when (action) {
-            "done" -> {
+            "done", "skip" -> {
                 val next = if (reminder.currentScheduledAt == scheduledAt)
                     Schedule.next(reminder.rule, maxOf(scheduledAt, now)) else reminder.nextDueAt
                 reminder.copy(nextDueAt = next, currentScheduledAt = null,
                     lastAcknowledgedScheduledAt = scheduledAt,
+                    status = if (next == null) "completed" else reminder.status)
+            }
+            "done_month", "done_week", "done_window" -> {
+                val boundary = completionBoundary(reminder, action, scheduledAt) ?: return reminder
+                val next = Schedule.next(reminder.rule, maxOf(boundary - 1, now))
+                reminder.copy(nextDueAt = next, currentScheduledAt = null, lastAcknowledgedScheduledAt = scheduledAt,
                     status = if (next == null) "completed" else reminder.status)
             }
             "snooze" -> {

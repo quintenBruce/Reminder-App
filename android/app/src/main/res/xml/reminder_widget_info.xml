@@ -1,6 +1,6 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:minWidth="250dp" android:minHeight="280dp"
-    android:targetCellWidth="4" android:targetCellHeight="5"
+    android:minWidth="130dp" android:minHeight="48dp"
+    android:targetCellWidth="3" android:targetCellHeight="1"
     android:initialLayout="@layout/widget_reminders"
     android:previewLayout="@layout/widget_reminders"
     android:resizeMode="horizontal|vertical"

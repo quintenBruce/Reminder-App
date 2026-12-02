@@ -10,11 +10,14 @@ import androidx.core.app.NotificationCompat
 import com.qcbru.remind.MainActivity
 import com.qcbru.remind.AlertAccess
 import com.qcbru.remind.R
+import com.qcbru.remind.data.ReminderAction
+import com.qcbru.remind.data.reminderActions
 import com.qcbru.remind.RemindApplication
 import com.qcbru.remind.data.PostedNotification
 import com.qcbru.remind.data.Reminder
 
 object AlertNotifier {
+    @Volatile internal var foregroundAlarm: ((String, String, String) -> Unit)? = null
     private const val notificationId = 1
     private const val migrationKey = "one_notification_per_reminder"
 
@@ -55,6 +58,7 @@ object AlertNotifier {
             return false
         }
         if (!test) store.savePostedNotification(uid, reminderId, PostedNotification(occurrenceId, dueAt!!, alertId))
+        if (priority) foregroundAlarm?.invoke(uid, reminderId, occurrenceId)
         return true
     }
 
@@ -67,7 +71,8 @@ object AlertNotifier {
             putExtra("reminderId", reminderId)
             putExtra("uid", uid)
         }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val priority = store(context).reminder(uid, reminderId)?.priority == true
+        val reminder = store(context).reminder(uid, reminderId)
+        val priority = reminder?.priority == true
         val usePriorityChannel = priority && AlertAccess.snapshot(context, true).channel
         val notification = NotificationCompat.Builder(context, AlertAccess.channelId(usePriorityChannel))
             .setSmallIcon(R.drawable.ic_notification)
@@ -79,12 +84,16 @@ object AlertNotifier {
                 data = Uri.parse("remind://priority/$identity")
                 putExtra("uid", uid); putExtra("reminderId", reminderId); putExtra("occurrenceId", occurrenceId)
             }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            notification.setCategory(NotificationCompat.CATEGORY_ALARM)
+            notification.setCategory(NotificationCompat.CATEGORY_ALARM).setContentIntent(alarm)
             if (Build.VERSION.SDK_INT < 34 || manager(context).canUseFullScreenIntent()) notification.setFullScreenIntent(alarm, true)
         }
         if (silent) notification.setSilent(true)
-        if (reminderId != "test") for (action in listOf("done", "later")) {
-            if (action == "later") {
+        val scheduledAt = occurrenceId.substringAfterLast('_').toLongOrNull()
+        val choices = if (scheduledAt != null) reminder?.let { reminderActions(it, scheduledAt) } else null
+        val buttons = choices?.let { values -> values.filter { it.id != "snooze" }.take(2) + values.last() }
+            ?: listOf(ReminderAction("done", "Done"), ReminderAction("snooze", "Remind me later"))
+        if (reminderId != "test") for ((action, label) in buttons) {
+            if (action == "snooze") {
                 val later = Intent(context, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                     data = Uri.parse("remind://later/$identity")
@@ -104,7 +113,7 @@ object AlertNotifier {
             }
             val pending = PendingIntent.getBroadcast(context, 0, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            notification.addAction(0, "Done", pending)
+            notification.addAction(0, label, pending)
         }
         return try {
             manager(context).notify(tag(uid, reminderId), notificationId, notification.build())

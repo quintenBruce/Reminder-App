@@ -8,14 +8,20 @@ import org.json.JSONObject
 
 data class PostedNotification(val occurrenceId: String, val dueAt: Long, val alertId: String)
 
-class LocalStore(context: Context) : SQLiteOpenHelper(context, "remind.db", null, 3) {
+class LocalStore(context: Context) : SQLiteOpenHelper(context, "remind.db", null, 4) {
+    private fun createSaveQueue(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE pending_saves(uid TEXT NOT NULL, id TEXT NOT NULL, accepted_at INTEGER NOT NULL, priority INTEGER NOT NULL, PRIMARY KEY(uid,id))")
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
+        createSaveQueue(db)
         db.execSQL("CREATE TABLE reminders(uid TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(uid,id))")
         db.execSQL("CREATE TABLE alerts(uid TEXT NOT NULL, alert_id TEXT NOT NULL, occurrence_id TEXT NOT NULL, shown_at INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(uid,alert_id))")
         db.execSQL("CREATE TABLE actions(request_id TEXT PRIMARY KEY, uid TEXT NOT NULL, reminder_id TEXT NOT NULL, occurrence_id TEXT NOT NULL, action TEXT NOT NULL, snooze_minutes INTEGER, snooze_at INTEGER, local_delivery INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE posted_notifications(uid TEXT NOT NULL, reminder_id TEXT NOT NULL, occurrence_id TEXT NOT NULL, due_at INTEGER NOT NULL, alert_id TEXT NOT NULL, PRIMARY KEY(uid,reminder_id))")
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 4) createSaveQueue(db)
         if (oldVersion < 2) db.execSQL("ALTER TABLE actions ADD COLUMN snooze_at INTEGER")
         if (oldVersion < 3) db.execSQL("CREATE TABLE posted_notifications(uid TEXT NOT NULL, reminder_id TEXT NOT NULL, occurrence_id TEXT NOT NULL, due_at INTEGER NOT NULL, alert_id TEXT NOT NULL, PRIMARY KEY(uid,reminder_id))")
     }
@@ -24,7 +30,8 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "remind.db", null
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val ids = reminders.map { it.id }.toSet()
+            val queued = pendingSaves(uid).map { it.id }.toSet()
+            val ids = reminders.map { it.id }.toSet() + queued
             db.rawQuery("SELECT id FROM reminders WHERE uid=?", arrayOf(uid)).use { cursor ->
                 while (cursor.moveToNext()) if (cursor.getString(0) !in ids)
                     db.delete("reminders", "uid=? AND id=?", arrayOf(uid, cursor.getString(0)))
@@ -32,7 +39,7 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "remind.db", null
             for (reminder in reminders) {
                 val hasPending = db.rawQuery("SELECT 1 FROM actions WHERE uid=? AND reminder_id=? LIMIT 1",
                     arrayOf(uid, reminder.id)).use { it.moveToFirst() }
-                if (!hasPending) db.insertWithOnConflict("reminders", null, ContentValues().apply {
+                if (!hasPending && reminder.id !in queued) db.insertWithOnConflict("reminders", null, ContentValues().apply {
                     put("uid", uid); put("id", reminder.id); put("data", reminder.asJson().toString())
                 }, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -144,11 +151,37 @@ class LocalStore(context: Context) : SQLiteOpenHelper(context, "remind.db", null
 
     fun removeAction(requestId: String) { writableDatabase.delete("actions", "request_id=?", arrayOf(requestId)) }
 
+    data class PendingSave(val id: String, val acceptedAt: Long, val priority: Boolean)
+
+    fun queueSave(uid: String, reminder: Reminder, acceptedAt: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertOrThrow("pending_saves", null, ContentValues().apply {
+                put("uid", uid); put("id", reminder.id); put("accepted_at", acceptedAt); put("priority", reminder.priority)
+            })
+            saveReminder(uid, reminder)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
+    fun pendingSaves(uid: String): List<PendingSave> = readableDatabase.rawQuery(
+        "SELECT id, accepted_at, priority FROM pending_saves WHERE uid=? ORDER BY accepted_at", arrayOf(uid)
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) add(PendingSave(cursor.getString(0), cursor.getLong(1), cursor.getInt(2) != 0))
+        }
+    }
+
+    fun finishSave(uid: String, id: String) {
+        writableDatabase.delete("pending_saves", "uid=? AND id=?", arrayOf(uid, id))
+    }
+
     fun clearAccount(uid: String) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for (table in listOf("reminders", "alerts", "actions", "posted_notifications")) db.delete(table, "uid=?", arrayOf(uid))
+            for (table in listOf("reminders", "alerts", "actions", "posted_notifications", "pending_saves")) db.delete(table, "uid=?", arrayOf(uid))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }

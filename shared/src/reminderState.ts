@@ -1,6 +1,7 @@
+import { Temporal } from '@js-temporal/polyfill';
 import { nextOccurrence, type ReminderRecord } from './schedule';
 
-export type OccurrenceAction = 'done' | 'dismiss' | 'snooze';
+export type OccurrenceAction = 'done' | 'dismiss' | 'snooze' | 'skip' | 'done_month' | 'done_week' | 'done_window';
 export const DEFAULT_ACK_MINUTES = 30;
 
 export function reminderSection(reminder: ReminderRecord): 'upcoming' | 'history' {
@@ -68,8 +69,16 @@ export function applyReminderAction(
   if (occurrenceAt != null && reminder.lastAcknowledgedScheduledAt === occurrenceAt && action !== 'dismiss') {
     throw new Error('That alert is already done.');
   }
-  const update: Partial<ReminderRecord> = { updatedAt: now, version: reminder.version + 1 };
-  if (action === 'done') {
+  const update: Partial<ReminderRecord> = { updatedAt: now, version: reminder.version + 1, leaseUntil: 0 };
+  if (action === 'done_month' || action === 'done_week' || action === 'done_window') {
+    if (occurrenceAt === null || (reminder.lastScheduledAt ?? occurrenceAt) > occurrenceAt) throw new Error('That alert is no longer current.');
+    const boundary = completionBoundary(reminder, action, occurrenceAt);
+    if (boundary === null) throw new Error('Invalid completion scope.');
+    update.nextDueAt = nextOccurrence(reminder.rule, Math.max(boundary - 1, now));
+    update.currentScheduledAt = null;
+    update.lastAcknowledgedScheduledAt = occurrenceAt;
+    if (update.nextDueAt === null) update.status = 'completed';
+  } else if (action === 'done' || action === 'skip') {
     const deliveredAlert = occurrenceAt !== null && occurrenceAt === reminder.lastScheduledAt && reminder.currentScheduledAt === null;
     if (!deliveredAlert) {
       const target = reminder.currentScheduledAt ?? reminder.nextDueAt ?? reminder.lastScheduledAt;
@@ -97,6 +106,25 @@ export function applyReminderAction(
         ? reminder.lastScheduledAt ?? reminder.nextDueAt : reminder.nextDueAt);
   }
   return update;
+}
+
+function completionBoundary(reminder: ReminderRecord, action: OccurrenceAction, at: number): number | null {
+  const rule = reminder.rule;
+  if (!('timeZone' in rule)) return null;
+  const day = Temporal.Instant.fromEpochMilliseconds(at).toZonedDateTimeISO(rule.timeZone).toPlainDate();
+  let end: Temporal.PlainDate;
+  if (action === 'done_week' && rule.kind === 'weekly') {
+    end = day.add({ days: 8 - day.dayOfWeek });
+  } else if (action === 'done_month' && (rule.kind === 'monthly_ranges' || rule.kind === 'monthly_range' || rule.kind === 'monthly_weekly')) {
+    end = day.with({ day: 1 }).add({ months: 1 });
+  } else if (action === 'done_window' && rule.kind === 'monthly_ranges' && reminder.completionPreference === 'window') {
+    const ranges = [...rule.ranges].sort((a, b) => a.startDay - b.startDay);
+    if (ranges.some((range, i) => i > 0 && ranges[i - 1].endDay >= range.startDay)) return null;
+    const range = ranges.find(value => value.startDay <= day.day && value.endDay >= day.day);
+    if (!range) return null;
+    end = day.with({ day: Math.min(range.endDay, day.daysInMonth) }).add({ days: 1 });
+  } else return null;
+  return end.toZonedDateTime(rule.timeZone).epochMilliseconds;
 }
 
 export function afterDelivery(

@@ -19,6 +19,39 @@ function reminder(partial: Partial<ReminderRecord> = {}): ReminderRecord {
   };
 }
 
+describe('period completion', () => {
+  const rule: ScheduleRule = {
+    kind: 'monthly_ranges', startAt: '2026-12-01T08:00:00-06:00',
+    timeZone: 'America/Chicago', hour: 8, minute: 0,
+    ranges: [{ startDay: 1, endDay: 10, everyDays: 2 }, { startDay: 10, endDay: 22, everyDays: 1 }],
+  };
+  const due = ms('2026-12-12T08:00:00-06:00');
+  const nextDay = ms('2026-12-13T08:00:00-06:00');
+  const nextMonth = ms('2027-01-01T08:00:00-06:00');
+
+  it('keeps the next day on skip or individual completion and advances the month only on explicit completion', () => {
+    const r = reminder({ rule, lastScheduledAt: due, lastSentAt: due, currentScheduledAt: due });
+    for (const action of ['done', 'skip'] as const) {
+      expect(applyReminderAction(r, action, due, null, `r1_${due}`)).toMatchObject({
+        nextDueAt: nextDay, lastAcknowledgedScheduledAt: due,
+      });
+    }
+    expect(applyReminderAction(r, 'done_month', due, null, `r1_${due}`)).toMatchObject({
+      nextDueAt: nextMonth, lastAcknowledgedScheduledAt: due, currentScheduledAt: null,
+    });
+  });
+
+  it('keeps nudging the last occurrence and never uses a December button to complete January', () => {
+    const last = ms('2026-12-22T08:00:00-06:00');
+    const delivered = ms('2026-12-22T23:50:00-06:00');
+    const r = reminder({ rule, lastScheduledAt: last, lastSentAt: delivered, currentScheduledAt: last });
+    expect(afterDelivery(r, last, delivered, true).update.nextDueAt).toBe(delivered + 30 * 60_000);
+    expect(applyReminderAction(r, 'done_month', nextMonth - 1000, null, `r1_${last}`).nextDueAt).toBe(nextMonth);
+    expect(() => applyReminderAction({ ...r, lastScheduledAt: nextMonth, currentScheduledAt: nextMonth },
+      'done_month', nextMonth, null, `r1_${last}`)).toThrow('no longer current');
+  });
+});
+
 describe('deterministic recurrence', () => {
   it.each(monthlyRangeCases)('$name', ({ rule, after, count, expected }) => {
     expect(previewOccurrences(rule, ms(after), count)).toEqual(expected.map(ms));

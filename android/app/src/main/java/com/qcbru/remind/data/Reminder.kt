@@ -23,6 +23,7 @@ data class Reminder(
     val priority: Boolean = false,
     val priorityOverride: Boolean? = null,
     val sharedPriority: Boolean = priority,
+    val completionPreference: String? = null,
 ) {
     val active get() = status == "active" && nextDueAt != null
     val currentAlert get() = lastScheduledAt != null && lastSentAt != null &&
@@ -32,6 +33,7 @@ data class Reminder(
     fun asJson(): JSONObject = JSONObject().apply {
         put("sharedPriority", sharedPriority)
         put("sharedId", sharedId); put("sharedVersion", sharedVersion); put("participantNames", org.json.JSONArray(participantNames)); put("priority", priority); put("priorityOverride", priorityOverride)
+        put("completionPreference", completionPreference)
         put("id", id); put("title", title); put("notes", notes); put("rule", rule)
         put("status", status); put("nextDueAt", nextDueAt); put("currentScheduledAt", currentScheduledAt)
         put("lastScheduledAt", lastScheduledAt); put("lastSentAt", lastSentAt)
@@ -57,6 +59,7 @@ data class Reminder(
             participantNames = json.optJSONArray("participantNames")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             priority = json.optBoolean("priority"),
             priorityOverride = if (json.isNull("priorityOverride")) null else json.getBoolean("priorityOverride"),
+            completionPreference = json.optString("completionPreference").takeIf { it.isNotBlank() },
             sharedPriority = json.optBoolean("sharedPriority", json.optBoolean("priority")),
         )
     }
@@ -122,9 +125,15 @@ data class Proposal(
     val priority: Boolean = false,
     val review: ProposalReview? = null,
     val expiresAt: Long? = null,
+    val rule: JSONObject? = null,
+    val nudgeMinutes: Int? = null,
+    val completionPreference: String? = null,
 ) {
     companion object {
         fun fromMap(map: Map<*, *>): Proposal = Proposal(
+            rule = (map["rule"] as? Map<*, *>)?.let { JSONObject(it) },
+            nudgeMinutes = (map["repeatUntilDoneMinutes"] as? Number)?.toInt(),
+            completionPreference = map["completionPreference"] as? String,
             expiresAt = (map["expiresAt"] as? Number)?.toLong(),
             review = readReview(map),
             priority = map["priority"] as? Boolean ?: false,

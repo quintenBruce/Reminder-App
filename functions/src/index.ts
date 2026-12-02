@@ -19,7 +19,7 @@ import { defineSecret } from 'firebase-functions/params';
 import { info, warn } from 'firebase-functions/logger';
 import OpenAI, { toFile } from 'openai';
 import { nextOccurrence, previewOccurrences, validateNudge, type ReminderRecord, type ScheduleRule } from '../../shared/src/schedule';
-import { afterDelivery, applyReminderAction, canPersistDelivery, hasCurrentAlert } from '../../shared/src/reminderState';
+import { afterDelivery, applyReminderAction, canPersistDelivery, hasCurrentAlert, type OccurrenceAction } from '../../shared/src/reminderState';
 import { deliveryDiagnostic } from './deliveryDiagnostics';
 import { errorFields, observe } from './observability';
 import { purgeLinkedConversations, purgeRelatedRecords, type RelatedRecordKind } from './reminderDeletion';
@@ -35,6 +35,7 @@ const model = process.env.OPENAI_MODEL || 'gpt-6.1-sol';
 
 type Action = 'create' | 'edit' | 'cancel' | 'delete' | 'done' | 'dismiss' | 'snooze' | 'list' | 'clarify';
 type ModelDecision = ScheduleDecision & {
+  completionPreference: ReminderRecord['completionPreference'] | null;
   recipientNames: string[]; action: Action; targetId: string | null; title: string | null; notes: string | null;
   repeatUntilDoneMinutes: number | null;
   snoozeMinutes: number | null; clearRepeatUntilDone: boolean; message: string;
@@ -46,12 +47,14 @@ export type Proposal = {
   repeatUntilDoneMinutes: number | null; snoozeMinutes: number | null;
   readback: string; preview: number[]; createdAt: number; expiresAt: number;
   participantIds?: string[]; sharedId?: string; sharedVersion?: number; priority?: boolean;
+  completionPreference?: ReminderRecord['completionPreference'];
   committedResult?: unknown;
 };
 
 const decisionSchema = {
   type: 'object', additionalProperties: false,
   properties: {
+    completionPreference: { type: ['string', 'null'], enum: ['occurrence', 'week', 'month', 'window', null] },
     recipientNames: { type: 'array', items: { type: 'string' } },
     action: { type: 'string', enum: ['create', 'edit', 'cancel', 'delete', 'done', 'snooze', 'list', 'clarify'] },
     targetId: { type: ['string', 'null'] }, title: { type: ['string', 'null'] }, notes: { type: ['string', 'null'] },
@@ -70,7 +73,7 @@ const decisionSchema = {
     repeatUntilDoneMinutes: { type: ['integer', 'null'] }, snoozeMinutes: { type: ['integer', 'null'] },
     clearRepeatUntilDone: { type: 'boolean' }, message: { type: 'string' },
   },
-  required: ['recipientNames', 'action', 'targetId', 'title', 'notes', 'kind', 'at', 'startAt', 'everyMinutes', 'timeZone',
+  required: ['completionPreference', 'recipientNames', 'action', 'targetId', 'title', 'notes', 'kind', 'at', 'startAt', 'everyMinutes', 'timeZone',
     'hour', 'minute', 'daysOfWeek', 'dayOfMonth', 'weekOfMonth', 'startDayOfMonth', 'endDayOfMonth', 'ranges', 'month', 'endAt', 'repeatUntilDoneMinutes', 'snoozeMinutes', 'clearRepeatUntilDone', 'message'],
 } as const;
 
@@ -87,11 +90,12 @@ async function deleteConversationTree(uid: string, conversationId: string) {
     });
   await db.recursiveDelete(conversationRef(uid, conversationId));
 }
-async function claimDraftForDeletion(uid: string, conversationId: string): Promise<boolean> {
+async function claimDraftForDeletion(uid: string, conversationId: string, cleanupAt?: number): Promise<boolean> {
   const ref = conversationRef(uid, conversationId);
   return db.runTransaction(async tx => {
     const snap = await tx.get(ref);
     if (!canDiscardDraft(snap.get('state'), snap.exists)) return false;
+    if (cleanupAt !== undefined && Number(snap.get('queuedCreateUntil') ?? 0) > cleanupAt) return false;
     if (snap.exists && snap.get('state') === 'draft') tx.update(ref, { state: 'deleting', updatedAt: Date.now() });
     return true;
   });
@@ -163,8 +167,8 @@ export const proposeAction = onCall({ region, secrets: [openAiKey], maxInstances
     model, store: false, reasoning: { effort: 'low' },
     max_output_tokens: 16384,
     text: { format: { type: 'json_schema', name: 'reminder_decision', strict: true, schema: decisionSchema } },
-    instructions: `You interpret reminder requests. Extract friend names into recipientNames when the user asks to share a NEW reminder. Copy names, nicknames, and @usernames verbatim from the request, even if misspelled, so the app can match them safely. Extract the name as spoken or typed even when it is missing from the friends list. For existing reminders preserve membership and return an empty recipientNames array. Never invent recipients. Friends: ${JSON.stringify(friends.map(({ uid, displayName, username }) => ({ uid, displayName, username })))}. Current instant: ${new Date().toISOString()}. Device IANA zone: ${zone}. Resolve references only to candidate IDs. Clarify unresolved ambiguity or missing timing. A named part of the day without an exact time is sufficient: use these preferred local times in the requested zone, or the device zone if unspecified: ${JSON.stringify(dayParts)}. An explicit clock time always wins. Preserve the requested day: if the suggested time already passed today, choose a reasonable later time within that same part of today if one remains; otherwise ask. Do not silently move an explicitly requested day. For create/edit return a complete schedule using an ISO offset instant in at/startAt. For a wall-clock recurrence choose an IANA timeZone and local hour/minute. Weekdays use 1=Monday through 7=Sunday. "Every 3rd Sunday of the month" uses kind=monthly_weekday, daysOfWeek=[7], weekOfMonth=3. For the last weekday of a month use weekOfMonth=-1; a fifth weekday occurs only in months that have one. "Starting the 10th of every month, every Friday" uses kind=monthly_weekly, daysOfWeek=[5], startDayOfMonth=10; the cutoff resets each month. For every month from the 10th through the 22nd, use kind=monthly_range, startDayOfMonth=10, endDayOfMonth=22 (inclusive), and daysOfWeek=[] for daily, or the requested weekday numbers (1 through 5 for weekdays). For multiple monthly ranges at one local time, or one monthly range repeating every N days, use monthly_ranges with {startDay,endDay,everyDays} per inclusive range. Every other day from the 1st through the 10th then daily from the 10th through the 22nd each month uses (1,10,2) and (10,22,1). Every three days from the 4th through the 16th each month uses (4,16,3). Each interval starts on its range's first day and resets monthly. Clarify continuous ranges crossing month-end, different times per range, or unsupported combinations. Use ranges=[] for other kinds. Use startAt for the earliest allowed occurrence, not for the repeating monthly bounds. A request like "every 5 minutes until done" is a one-time occurrence with repeatUntilDoneMinutes=5, not a perpetual interval rule. For an edit, provide the entire replacement schedule when changing timing; otherwise kind=null preserves it. Use clearRepeatUntilDone=true only if the user removes those nudges. If the user revises a pending creation, return action=create with full revised fields. Use delete for delete/remove/erase requests: it permanently erases the reminder and its related records after confirmation. Cancel only stops scheduling and retains history. Never offer dismiss. Keep responses short. Never invent a target ID.`,
-    input: JSON.stringify({ utterance, history, pendingProposal: pending ? { action: pending.action, targetId: pending.targetId, title: pending.title, notes: pending.notes, rule: pending.rule, repeatUntilDoneMinutes: pending.repeatUntilDoneMinutes, snoozeMinutes: pending.snoozeMinutes } : null,
+    instructions: `You interpret reminder requests. Extract friend names into recipientNames when the user asks to share a NEW reminder. Copy names, nicknames, and @usernames verbatim from the request, even if misspelled, so the app can match them safely. Extract the name as spoken or typed even when it is missing from the friends list. For existing reminders preserve membership and return an empty recipientNames array. Never invent recipients. Friends: ${JSON.stringify(friends.map(({ uid, displayName, username }) => ({ uid, displayName, username })))}. Current instant: ${new Date().toISOString()}. Device IANA zone: ${zone}. Resolve references only to candidate IDs. Clarify unresolved ambiguity or missing timing. Recommend completionPreference based on the user's wording and conversation, not the title. Use occurrence for separate tasks, week for one task per week, month for one task per month, and window only for separate explicitly described nonoverlapping monthly ranges. Return null when unclear or when an edit does not change completion intent. Choices recommend buttons and do not apply actions. A named part of the day without an exact time is sufficient: use these preferred local times in the requested zone, or the device zone if unspecified: ${JSON.stringify(dayParts)}. An explicit clock time always wins. Preserve the requested day: if the suggested time already passed today, choose a reasonable later time within that same part of today if one remains; otherwise ask. Do not silently move an explicitly requested day. For create/edit return a complete schedule using an ISO offset instant in at/startAt. For a wall-clock recurrence choose an IANA timeZone and local hour/minute. Weekdays use 1=Monday through 7=Sunday. "Every 3rd Sunday of the month" uses kind=monthly_weekday, daysOfWeek=[7], weekOfMonth=3. For the last weekday of a month use weekOfMonth=-1; a fifth weekday occurs only in months that have one. "Starting the 10th of every month, every Friday" uses kind=monthly_weekly, daysOfWeek=[5], startDayOfMonth=10; the cutoff resets each month. For every month from the 10th through the 22nd, use kind=monthly_range, startDayOfMonth=10, endDayOfMonth=22 (inclusive), and daysOfWeek=[] for daily, or the requested weekday numbers (1 through 5 for weekdays). For multiple monthly ranges at one local time, or one monthly range repeating every N days, use monthly_ranges with {startDay,endDay,everyDays} per inclusive range. Every other day from the 1st through the 10th then daily from the 10th through the 22nd each month uses (1,10,2) and (10,22,1). Every three days from the 4th through the 16th each month uses (4,16,3). Each interval starts on its range's first day and resets monthly. Clarify continuous ranges crossing month-end, different times per range, or unsupported combinations. Use ranges=[] for other kinds. Use startAt for the earliest allowed occurrence, not for the repeating monthly bounds. A request like "every 5 minutes until done" is a one-time occurrence with repeatUntilDoneMinutes=5, not a perpetual interval rule. For an edit, provide the entire replacement schedule when changing timing; otherwise kind=null preserves it. Use clearRepeatUntilDone=true only if the user removes those nudges. If the user revises a pending creation, return action=create with full revised fields. Use delete for delete/remove/erase requests: it permanently erases the reminder and its related records after confirmation. Cancel only stops scheduling and retains history. Never offer dismiss. Keep responses short. Never invent a target ID.`,
+    input: JSON.stringify({ utterance, history, pendingProposal: pending ? { action: pending.action, targetId: pending.targetId, completionPreference: pending.completionPreference, title: pending.title, notes: pending.notes, rule: pending.rule, repeatUntilDoneMinutes: pending.repeatUntilDoneMinutes, snoozeMinutes: pending.snoozeMinutes } : null,
       candidates: candidates.map(r => ({ id: r.id, title: r.title, status: r.status, rule: r.rule, repeatUntilDoneMinutes: r.repeatUntilDoneMinutes, nextDueAt: r.nextDueAt })) }),
   });
   trace.stage('interpretation.received', { aiDurationMs: Date.now() - aiStartedAt, outputLength: response.output_text?.length ?? 0 });
@@ -230,11 +234,13 @@ export const proposeAction = onCall({ region, secrets: [openAiKey], maxInstances
     priority: candidate?.sharedPriority ?? candidate?.priority ?? false,
     id: randomUUID(), conversationId, action: d.action, targetId: candidate?.id ?? null, baseVersion: candidate?.version ?? null,
     originalWording: utterance,
+    ...((d.completionPreference ?? pending?.completionPreference ?? candidate?.completionPreference) ?
+      { completionPreference: (d.completionPreference ?? pending?.completionPreference ?? candidate?.completionPreference)! } : {}),
     title, notes, rule, repeatUntilDoneMinutes: nudgeMinutes,
     snoozeMinutes: d.snoozeMinutes, readback, preview, createdAt: now, expiresAt: now + 10 * 60_000,
   };
   await Promise.all([
-    conversation.set(draftMetadata, { merge: true }),
+    conversation.set({ ...draftMetadata, ...(d.action === 'create' ? { queuedCreateUntil: now + 30 * 24 * 60 * 60_000 } : {}) }, { merge: true }),
     root(uid).collection('proposals').doc(proposal.id).set(proposal),
     turns.add({ user: utterance, assistant: readback, proposalId: proposal.id, createdAt: now }),
   ]);
@@ -242,7 +248,7 @@ export const proposeAction = onCall({ region, secrets: [openAiKey], maxInstances
   return { conversationId, reply: readback, proposal: { ...proposal, review } };
 }));
 
-async function applyAction(uid: string, reminderId: string, action: 'done' | 'dismiss' | 'snooze', snoozeMinutes: number | null, requestId: string, expectedVersion?: number | null, occurrenceId?: string, conversationId?: string, localDelivery = false, snoozeAt?: number) {
+async function applyAction(uid: string, reminderId: string, action: OccurrenceAction, snoozeMinutes: number | null, requestId: string, expectedVersion?: number | null, occurrenceId?: string, conversationId?: string, localDelivery = false, snoozeAt?: number) {
   const ref = root(uid).collection('reminders').doc(reminderId);
   const idempotency = root(uid).collection('actions').doc(requestId);
   const now = Date.now();
@@ -261,14 +267,14 @@ async function applyAction(uid: string, reminderId: string, action: 'done' | 'di
     let update: Partial<ReminderRecord>;
     try { update = applyReminderAction(r, action, now, snoozeMinutes, occurrenceId, localDelivery, snoozeAt); }
     catch (error) { throw new HttpsError('failed-precondition', error instanceof Error ? error.message : 'Invalid occurrence action.'); }
-    tx.update(ref, action === 'done' ? { ...update, dismissedAt: FieldValue.delete() } : update);
+    tx.update(ref, update.lastAcknowledgedScheduledAt != null ? { ...update, dismissedAt: FieldValue.delete() } : update);
     const alertAt = occurrenceId?.startsWith(`${reminderId}_`)
       ? Number(occurrenceId.slice(reminderId.length + 1)) : r.lastScheduledAt;
     if (alertAt != null && Number.isFinite(alertAt) &&
         ((r.lastSentAt != null && r.lastScheduledAt === alertAt) ||
           (localDelivery && r.nextDueAt === alertAt && alertAt <= now))) {
       tx.set(root(uid).collection('occurrences').doc(`${reminderId}_${alertAt}`),
-        action === 'done' ? { reminderId, acknowledgedAt: now, acknowledgment: 'done', ...(localDelivery ? { deliverySource: 'local' } : {}) }
+        update.lastAcknowledgedScheduledAt != null ? { reminderId, acknowledgedAt: now, acknowledgment: action, ...(localDelivery ? { deliverySource: 'local' } : {}) }
           : action === 'snooze' ? { reminderId, snoozedUntil: update.nextDueAt, ...(localDelivery ? { deliverySource: 'local' } : {}) }
             : { reminderId, dismissedAt: now },
         { merge: true });
@@ -287,7 +293,7 @@ export const applyOccurrenceAction = onCall({ region }, request => observe('appl
   const uid = await authorize(request);
   const reminderId = textValue(request.data?.reminderId, 100);
   const action = request.data?.action;
-  if (!['done', 'dismiss', 'snooze'].includes(action)) throw new HttpsError('invalid-argument', 'Invalid action.');
+  if (!['done', 'dismiss', 'snooze', 'skip', 'done_month', 'done_week', 'done_window'].includes(action)) throw new HttpsError('invalid-argument', 'Invalid action.');
   const requestId = textValue(request.data?.requestId, 100);
   const localDelivery = request.data?.deliverySource === 'local';
   const result = await applyAction(uid, reminderId, action, request.data?.snoozeMinutes ?? null, requestId, null,
@@ -399,15 +405,18 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     trace.stage('proposal.deletedReminder', { proposalId, reminderId: p.targetId, relatedRecordsRemoved: result.removed });
     return result;
   }
-  if (Date.now() > p.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired. Please ask again.', { reason: 'proposal_expired' });
+  const requestedAt = request.data?.acceptedAt;
+  const acceptedAt = p.action === 'create' && Number.isSafeInteger(requestedAt) &&
+    requestedAt >= p.createdAt - 60_000 && requestedAt <= Date.now() ? Math.max(requestedAt, p.createdAt) : null;
+  if (acceptedAt === null && Date.now() > p.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired. Please ask again.', { reason: 'proposal_expired' });
   if (['done', 'dismiss', 'snooze'].includes(p.action)) {
     const result = await applyAction(uid, p.targetId!, p.action as 'done' | 'dismiss' | 'snooze', p.snoozeMinutes, proposalId, p.baseVersion, undefined, p.conversationId);
     await ref.update({ committedResult: result });
     trace.stage('proposal.committed', { proposalId, reminderId: p.targetId, action: p.action });
     return result;
   }
-  if (p.sharedId || p.participantIds?.length) return commitShared(uid, p, typeof request.data?.priority === 'boolean' ? request.data.priority : p.priority === true);
-  const target = p.targetId ? root(uid).collection('reminders').doc(p.targetId) : root(uid).collection('reminders').doc();
+  if (p.sharedId || p.participantIds?.length) return commitShared(uid, p, typeof request.data?.priority === 'boolean' ? request.data.priority : p.priority === true, acceptedAt);
+  const target = p.targetId ? root(uid).collection('reminders').doc(p.targetId) : root(uid).collection('reminders').doc(p.id);
   const now = Date.now();
   const result = await db.runTransaction(async tx => {
     const conversation = conversationRef(uid, p.conversationId);
@@ -418,7 +427,7 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     if (!canConfirmDraft(conversationSnap.get('state'))) {
       throw new HttpsError('failed-precondition', 'Conversation was abandoned. Please ask again.', { reason: 'conversation_abandoned' });
     }
-    if (now > current.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired.', { reason: 'proposal_expired' });
+    if (acceptedAt === null && now > current.expiresAt) throw new HttpsError('failed-precondition', 'Proposal expired.', { reason: 'proposal_expired' });
     const existing = prior?.exists ? record(prior.data()!, prior.id) : null;
     if (p.targetId && (!existing || existing.version !== p.baseVersion)) {
       throw new HttpsError('failed-precondition', 'Reminder changed. Please ask again.', { reason: 'reminder_changed' });
@@ -429,13 +438,15 @@ export const confirmProposal = onCall({ region, timeoutSeconds: 540 }, request =
     }
     if (p.action === 'create' || p.action === 'edit') {
       if (!p.rule || !p.title) throw new HttpsError('internal', 'Incomplete proposal.');
-      const nextDueAt = nextOccurrence(p.rule, now);
+      const nextDueAt = nextOccurrence(p.rule, acceptedAt ?? now);
       if (!nextDueAt) throw new HttpsError('failed-precondition', 'The proposed time has passed.', { reason: 'schedule_passed' });
       const next: ReminderRecord = {
         priority: typeof request.data?.priority === 'boolean' ? request.data.priority : p.priority === true,
         id: target.id, title: p.title, notes: p.notes ?? '', originalWording: p.originalWording,
+        ...(p.completionPreference ? { completionPreference: p.completionPreference } : {}),
         rule: p.rule, repeatUntilDoneMinutes: p.repeatUntilDoneMinutes,
         status: 'active', nextDueAt, currentScheduledAt: null,
+        ...(acceptedAt !== null ? { leaseUntil: now + 120_000 } : {}),
         version: (existing?.version ?? 0) + 1, createdAt: existing?.createdAt ?? now, updatedAt: now,
       };
       tx.set(target, next);
@@ -559,11 +570,14 @@ export const ensureAcknowledgmentPolicy = onCall({ region, timeoutSeconds: 540 }
 }));
 
 export const cleanupDraftConversations = onSchedule({ schedule: '0 3 * * *', timeZone: 'UTC', region, maxInstances: 1 }, async () => {
-  const cutoff = Date.now() - 24 * 60 * 60_000;
+  const now = Date.now();
+  const cutoff = now - 24 * 60 * 60_000;
+  const drafts = db.collectionGroup('conversations').where('state', 'in', ['draft', 'deleting'])
+    .where('updatedAt', '<=', cutoff).orderBy('updatedAt').limit(100);
   let deleted = 0;
+  let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
   for (;;) {
-    const page = await db.collectionGroup('conversations').where('state', 'in', ['draft', 'deleting'])
-      .where('updatedAt', '<=', cutoff).orderBy('updatedAt').limit(100).get();
+    const page = await (cursor ? drafts.startAfter(cursor) : drafts).get();
     if (page.empty) break;
     for (const doc of page.docs) {
       if (doc.ref.parent.parent?.parent?.id !== 'users') {
@@ -571,11 +585,12 @@ export const cleanupDraftConversations = onSchedule({ schedule: '0 3 * * *', tim
         return;
       }
       const uid = doc.ref.parent.parent!.id;
-      if (await claimDraftForDeletion(uid, doc.id)) {
+      if (await claimDraftForDeletion(uid, doc.id, now)) {
         await deleteConversationTree(uid, doc.id);
         deleted++;
       }
     }
+    cursor = page.docs.at(-1);
   }
   info('cleanupDraftConversations.completed', { operation: 'cleanupDraftConversations', deleted });
 });

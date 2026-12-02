@@ -18,7 +18,28 @@ class ActionSync(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val repo = RemindRepository(applicationContext)
         val uid = repo.auth.currentUser?.uid ?: return Result.success()
         val store = (applicationContext as RemindApplication).store
+        val uploaded = mutableListOf<String>()
+        var retrySaves = false
+        for (save in store.pendingSaves(uid)) {
+            if (repo.auth.currentUser?.uid != uid) return Result.success()
+            try {
+                val result = repo.call("confirmProposal", mapOf("proposalId" to save.id,
+                    "acceptedAt" to save.acceptedAt, "priority" to save.priority))
+                if (result["reminderId"] != save.id) {
+                    retrySaves = true
+                    continue
+                }
+                uploaded.add(save.id)
+                if (store.pending(uid).none { it.reminderId == save.id }) {
+                    repo.refreshReminder(uid, save.id)
+                    store.finishSave(uid, save.id)
+                }
+            } catch (error: CancellationException) { throw error }
+            catch (_: Exception) { retrySaves = true }
+        }
+        val waitingForSave = store.pendingSaves(uid).map { it.id }.toSet() - uploaded.toSet()
         for (pending in store.pending(uid)) {
+            if (pending.reminderId in waitingForSave) continue
             if (repo.auth.currentUser?.uid != uid) return Result.success()
             try {
                 repo.call("applyOccurrenceAction", mapOf(
@@ -49,7 +70,13 @@ class ActionSync(context: Context, params: WorkerParameters) : CoroutineWorker(c
             } catch (error: CancellationException) { throw error }
             catch (_: Exception) { return Result.retry() }
         }
-        return Result.success()
+        for (id in uploaded) {
+            if (store.pending(uid).none { it.reminderId == id }) store.finishSave(uid, id)
+        }
+        if (uploaded.isNotEmpty()) {
+            applicationContext.sendBroadcast(Intent(RemindRepository.LOCAL_CHANGE_ACTION).setPackage(applicationContext.packageName))
+        }
+        return if (retrySaves) Result.retry() else Result.success()
     }
 
     companion object {

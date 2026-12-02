@@ -2,8 +2,6 @@
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:padding="8dp"
-    android:background="@drawable/widget_background"
     android:contentDescription="@string/widget_compose"
-    android:scaleType="centerInside"
-    android:src="@drawable/ic_notification" />
+    android:scaleType="fitCenter"
+    android:src="@mipmap/ic_launcher" />

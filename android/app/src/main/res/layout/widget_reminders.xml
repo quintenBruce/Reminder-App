@@ -1,10 +1,9 @@
-<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+<ImageView xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:gravity="center_vertical"
-    android:padding="16dp"
+    android:padding="8dp"
     android:background="@drawable/widget_background"
-    android:text="@string/widget_compose"
-    android:textColor="#DCE9F1"
-    android:textSize="18sp" />
+    android:contentDescription="@string/widget_compose"
+    android:scaleType="centerInside"
+    android:src="@drawable/ic_notification" />
